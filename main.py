@@ -13984,8 +13984,21 @@ def _h1_alert(title, body, key=None, every=3600):
     return ok
 
 
+def _h1_mkt_closed(now):
+    """FX 장이 닫혀 있나. 금요일 17:00 ET ~ 일요일 17:00 ET."""
+    wd, h = now.weekday(), now.hour                       # 월=0 … 금=4 토=5 일=6
+    return (wd == 4 and h >= 17) or wd == 5 or (wd == 6 and h < 17)
+
+
 def _h1_watchdog():
-    """계산이 멈췄는지 본다. 70분 넘게 한 번도 성공하지 못했으면 메일 (6시간에 한 번)."""
+    """계산이 멈췄는지 본다. 70분 넘게 한 번도 성공하지 못했으면 메일 (6시간에 한 번).
+
+    [2026-11-27 개선] 예전에는 원인과 무관하게 무조건 'Render 재시작하면 풀린다' 고 적었다.
+      그런데 멈추는 이유는 크게 둘이고 처방이 정반대다:
+        ⓐ 브로커(OANDA) 쪽 장애·점검 — 캔들이 5xx 로 떨어진다. **재시작해도 안 고쳐진다.**
+           (예: 2026-11-28 토 08:00~17:00 ET OANDA 정기 점검 중 전부 520)
+        ⓑ 봇이 어딘가에 매달림 — 계산 잠금이 잡혀 있다. 이때만 재시작이 답이다.
+      둘을 구분해서 적는다. 틀린 처방으로 멀쩡한 봇을 재시작하는 걸 막으려는 것이다."""
     now = _h1_dt.now(_H1_NY)
     ok = _H1_WATCH.get("last_ok")
     if ok is None:
@@ -14000,11 +14013,32 @@ def _h1_watchdog():
     _H1_WATCH["stall_sent"] = now
     bars = ", ".join(f"{p} {v.index[-1]:%m-%d %H:%M}" for p, v in
                      ((p, _H1_CACHE.get(p)) for p in _H1_PAIRS) if v is not None and len(v))
-    _h1_alert("⛔ 봇이 멈췄다",
+    locked = _H1_LOCK.locked()
+    # 최근 로그에서 '캔들 실패' 가 몇 건인지 — 브로커 쪽 문제인지 가르는 신호
+    recent = [s for s in (_H1_STATE.get("log") or [])[-20:] if "캔들 실패" in s]
+    brk = [s for s in recent if any(c in s for c in ("50", "52", "timeout", "Max retries"))]
+    closed = _h1_mkt_closed(now)
+    if recent and not locked:
+        cause = ("브로커(OANDA) 쪽으로 보인다 — 캔들 요청이 전부 실패하고 있다.\n"
+                 f"   최근 실패 {len(recent)}건" + (f" (서버 오류/시간초과 {len(brk)}건)" if brk else "") + "\n"
+                 f"   마지막: {recent[-1]}\n\n"
+                 "→ **재시작해도 안 고쳐진다.** 봇은 30초마다 혼자 다시 시도하므로\n"
+                 "   OANDA 가 돌아오면 저절로 복구된다. 기다리면 된다.\n"
+                 "   OANDA 점검 일정: https://www.oanda.com/planned-maintenance/")
+    elif locked:
+        cause = ("봇이 어딘가에 매달렸다 (계산 잠금이 잡혀 있다).\n\n"
+                 "→ Render 대시보드에서 서비스를 재시작하면 풀린다.")
+    else:
+        cause = ("원인이 분명하지 않다 (캔들 실패 기록도 없고 잠금도 안 잡혀 있다).\n\n"
+                 "→ /h24_status 의 '최근기록' 을 먼저 보고, 단서가 없으면 재시작한다.")
+    _h1_alert("⛔ 봇이 멈췄다" + (" (장 마감 중)" if closed else ""),
               f"마지막으로 계산이 성공한 시각: {ok:%Y-%m-%d %H:%M} ET ({mins:.0f}분 전)\n"
               f"가진 데이터 마지막 봉: {bars or '없음'}\n"
-              f"계산 잠금: {'잡혀 있음 (어딘가에 매달림)' if _H1_LOCK.locked() else '풀려 있음'}\n\n"
-              "Render 대시보드에서 서비스를 재시작하면 풀린다.",
+              f"계산 잠금: {'잡혀 있음' if locked else '풀려 있음'}\n"
+              + (f"FX 장: **닫혀 있다** (금 17:00 ~ 일 17:00 ET). "
+                 f"이 동안에는 신호도 주문도 생기지 않으므로 놓친 거래는 없다.\n" if closed else
+                 "FX 장: 열려 있다 — 이 동안의 신호를 놓쳤을 수 있다.\n")
+              + f"\n■ 원인 추정\n   {cause}",
               key="stall", every=6 * 3600)
 
 
@@ -14420,7 +14454,7 @@ def _h1_blocked_scan(instr, df, dc, cfg, pip, cost, blk, cdir=0):
         return {"done": True, "R": pips / risk, "exit": why, "hrs": k - i,
                 "xt": idx[k], "x": ex}
 
-    out, prev = [], {}
+    out, seen = [], {}                           # seen: (방향, 신호봉) → out 의 자리
     life = max(1, int((cfg.get("life") or {}).get(instr, 10)))   # 엔진과 같은 신호 수명
     for i in range(210, n):
         b = [s for s in sig[max(0, i - life + 1):i + 1] if s]
@@ -14430,7 +14464,6 @@ def _h1_blocked_scan(instr, df, dc, cfg, pip, cost, blk, cdir=0):
             if 1 in b and c[i] < mid: sd = 1
             elif -1 in b and c[i] > mid: sd = -1
         if not sd:
-            prev = {}
             continue
         # 걸린 사유를 '전부' 모은다. 하나만 풀어도 통과하는 게 아니라
         # 여러 개가 동시에 막고 있는 경우가 많아서, 시트에 다 적어둔다.
@@ -14449,20 +14482,40 @@ def _h1_blocked_scan(instr, df, dc, cfg, pip, cost, blk, cdir=0):
         why = allw[0] if allw else None          # 집계용 대표 사유 (기존 순서 유지)
         whyall = " + ".join(_h1_recv_why(instr, sd, cdir) if w == "금리 내는 방향" else w
                             for w in allw)       # 기록용 전체 사유
-        # [2026-11-19 버그수정] 통과하면 why 가 None 인데, 아직 기록된 적 없는 방향은
-        #   prev.get(sd) 도 None 을 돌려준다 → None == None 이라 **통과 신호가 전부 버려졌다.**
-        #   실거래로 들어간 신호가 시트에 한 건도 안 남던 원인. 없음 표시를 따로 둔다.
-        if prev.get(sd, "\x00") == why:
-            continue                             # 같은 신호가 같은 이유로 연달아 → 첫 봉만
-        prev = {sd: why}
+        # [2026-11-28 버그수정] 중복제거 키가 why(= allw[0]) 였다. 그런데 allw[0] 은
+        #   **시간 필터가 들고 나면서 바뀐다** — 12시·17시·금요일은 봉마다 켜졌다 꺼진다.
+        #   그래서 **똑같은 다이버전스 하나가 사유만 바뀌며 여러 줄로 기록됐다.**
+        #   실측(2026년, 4쌍): 596줄이 실제로는 서로 다른 신호 250개 = **2.38배 부풀림**.
+        #   줄마다 그림자 거래를 따로 세므로 '막아서 아낀 돈' 도 같이 부풀고(−$15,674 vs −$6,079),
+        #   줄마다 다른 필터에 귀속돼 **사유별 순위가 6개 중 5개 뒤바뀐다**
+        #   (일봉 200EMA 는 −$2,016 → +$4,753 으로 부호까지 바뀐다).
+        #   → 키를 '그 신호를 만든 다이버전스 봉'으로 바꾼다. 신호가 바뀌어야만 새 줄이 된다.
+        #   기록·집계 전용 경로다. 주문을 내는 _h1_engine 은 이 함수를 쓰지 않는다.
+        _sbar = None
+        for _k in range(life):                   # 이 방향 신호를 만든 가장 최근 봉
+            _j = i - _k
+            if _j >= 0 and sig[_j] == sd:
+                _sbar = _j
+                break
+        _key = (sd, _sbar)
         if idx[i] < _H1_START:
             continue
+        # 같은 신호는 한 줄만. 단 그 신호가 나중에 **통과**하면 통과한 봉으로 바꿔 적는다 —
+        # 엔진이 실제로 진입하는 봉이 그 봉이기 때문이다 (첫 봉만 남기면 실거래가 사라진다).
+        _at = seen.get(_key)
+        if _at is not None and not (why is None and out[_at]["사유"] != "통과"):
+            continue
         sh = shadow(i, sd) or {"done": False}
-        out.append({"통화": instr.replace("_", "/"), "봉": idx[i], "시각": et[i],
-                    "방향": "매수" if sd == 1 else "매도", "사유": why or "통과",
-                    "사유전체": whyall or "통과", "사유수": len(allw),
-                    "확정": bool(sh.get("done")), "R": sh.get("R"),
-                    "청산": sh.get("exit"), "보유h": sh.get("hrs")})
+        row = {"통화": instr.replace("_", "/"), "봉": idx[i], "시각": et[i],
+               "방향": "매수" if sd == 1 else "매도", "사유": why or "통과",
+               "사유전체": whyall or "통과", "사유수": len(allw),
+               "확정": bool(sh.get("done")), "R": sh.get("R"),
+               "청산": sh.get("exit"), "보유h": sh.get("hrs")}
+        if _at is None:
+            seen[_key] = len(out)
+            out.append(row)
+        else:
+            out[_at] = row                       # 막힘 → 통과로 승격
     return out
 
 
@@ -14846,6 +14899,39 @@ def _h1_rate_sheet(cfg):
         _h1_log(f"금리 표 실패: {str(e)[:80]}")
 
 
+def _h1_deadlock(cfg):
+    """[2026-11-28] **금리 방향과 일봉 추세가 서로 반대를 요구하는 통화쌍** 을 찾는다.
+
+    왜 중요한가: '금리 내는 방향 금지'(11-24 채택)는 한 방향만 허용하고,
+    일봉 200EMA 필터도 한 방향만 허용한다. 둘이 반대를 가리키면 그 통화쌍은
+    **어떤 신호도 통과할 수 없다** — 고장이 아니라 설계대로지만, 지금까지
+    어디에도 표시되지 않아서 '왜 거래가 없지' 를 알 방법이 없었다.
+
+    실측(2021-07~2026-11, 일별): 4쌍 중 0개 교착 31.5% · 1개 36.1% · 2개 15.9%
+      · 3개 11.4% · 4개 5.1%. 즉 **3쌍 이상이 동시에 멈추는 날이 16.5%** 다.
+    교착 구간에 경계에서 새어 들어간 거래들은 성적이 나빴다
+      (USD_JPY −0.68R · EUR_JPY −1.10R · AUD_JPY −1.10R / 교착 아닐 때 +0.39~+0.62R).
+      → 막는 것 자체는 옳다. 표시만 없었던 것이다."""
+    if not cfg.get("recvonly"):
+        return {}
+    tr = _H1_STATE.get("trend") or {}
+    try:
+        cd = _h1_carry_dirs(cfg) or {}
+    except Exception:
+        cd = (_H1_FINCACHE.get("dir") or {})
+    out = {}
+    for k in _H1_PAIRS:
+        t, d = tr.get(k), cd.get(k)
+        if not t or not d:
+            continue
+        trend_side = 1 if t["up"] else -1
+        if trend_side != d:
+            out[k] = {"금리": "매수" if d > 0 else "매도",
+                      "추세": "매수" if trend_side > 0 else "매도",
+                      "거리": round(float(t["dist"]), 2)}
+    return out
+
+
 def _h1_blocked_lines(cfg, today):
     """메일에 들어갈 줄들."""
     rows = _h1_blocked_mark(_h1_blocked_all(cfg))
@@ -14900,6 +14986,14 @@ def _h1_blocked_lines(cfg, today):
             a[0] += 1; a[1] += -r["R"] * risk
         for w, (nn, v) in sorted(agg.items(), key=lambda x: -x[1][1]):
             L.append(f"  {w:<14} {nn:>3}건  {v:+,.0f}$")
+        # [2026-11-28] 이 표로 필터를 채택·기각하지 마라. 실제로 거꾸로 나온 적이 있다.
+        #   이 표는 'MACD 반대' 를 +$5,330(최악의 필터)로 찍었는데, 전체 재시뮬에서는
+        #   MACD 를 끄면 2021-26 이 +$105,593 → +$96,003 (**-$9,590**) 으로 나빠졌다.
+        #   이유 ① 그림자 거래를 서로 독립으로 센다 — 실제로는 앞 거래가 뒤 신호를 막는다
+        #        ② allw[0] 이 그 사유인 것만 세므로 치우친 부분집합이다
+        #        ③ 그림자끼리 겹쳐서 같은 움직임을 여러 번 센다
+        L.append("  ※ 이 표는 '지금 뭐가 몇 건 막고 있나' 용이다. **필터 채택·기각의 근거가 아니다**")
+        L.append("    (MACD 가 여기서 최악으로 찍혔지만 전체 재시뮬에서는 끄면 −$9,590 였다)")
         if dup:
             L.append(f"  (제외됨 {len(dup)}건 — 봇이 같은 움직임을 실제로 잡았거나 이미 포지션 보유 중)")
         L.append("  (+ 면 막아서 이득, − 면 막아서 손해. 기본 위험 기준이라 크기 배수는 빼고 계산)")
@@ -15547,6 +15641,14 @@ def _h1_email_body(today, cfg):
         L += [f"■ 변동성 하한: ATR14 가 스프레드의 {cfg['atrmin']:g}배 미만이면 진입 안 함", ""]
     if cfg["postf"]:
         L += [f"■ FOMC 발표 직후 {cfg['postf']:g}시간은 진입하지 않음 (발표 전 24시간은 위험 2배 그대로)", ""]
+    _dead = _h1_deadlock(cfg)                                     # [2026-11-28]
+    if _dead:
+        L.append(f"■ ⛔ 거래가 원천 봉쇄된 통화쌍 {len(_dead)}개 — 금리 방향과 일봉 추세가 서로 반대다")
+        for k, v in _dead.items():
+            L.append(f"  {k}: 금리는 {v['금리']}만 허용, 추세는 {v['추세']}만 허용 → 어떤 신호도 못 지나간다")
+        L.append("  추세가 뒤집히거나 금리차 부호가 바뀌어야 풀린다. 고장이 아니라 설계대로다")
+        L.append(f"  (과거 교착 구간의 경계 거래 성적은 −0.7~−1.1R 로 나빴다. 막는 게 맞다)")
+        L.append("")
     if _H1_STATE.get("trend"):
         tr = _H1_STATE["trend"]
         L.append("■ 일봉 200EMA 상태 — 방향 · 거리 · 전환 예상")
@@ -16217,6 +16319,7 @@ def h24_status_endpoint(run: int = 0):
                                      if k in (_H1_FINCACHE.get("gap") or {}) else "")
                              for k, v in (_h1_carry_dirs(cfg) or {}).items()} or "아직 조회 전",
                    "금리방향출처": _H1_FINCACHE.get("src", ""),
+                   "원천봉쇄": (_h1_deadlock(cfg) or "없음 — 네 쌍 다 거래 가능"),
                    "진입금지시간ET": {k: _h1_hours_text(v) for k, v in cfg["blocks"].items()},
                    "진입금지시간개수": {k: len(v) for k, v in cfg["blocks"].items()},
                    "다음FOMC": [f for f in cfg["fomc"] if f >= f"{_h1_dt.now(_H1_NY):%Y-%m-%d}"][:3],
@@ -16465,6 +16568,10 @@ def h24_blocked_endpoint(days: int = 7):
                       f"→ {r['겹침']['종류']}, 실제 {r['겹침']['t']:%m-%d %H:%M} {r['겹침']['usd']:+,.0f}$"
                       for r in dup],
             "기준시각": _H1_START.strftime("%Y-%m-%d %H:%M"),
+            "⚠️사유별_주의": ("이 표로 필터를 채택·기각하지 마라. 그림자 거래를 서로 독립으로 세고 "
+                          "대표사유 하나에만 귀속시키므로 부호가 거꾸로 나올 수 있다. 실제로 "
+                          "'MACD 반대'가 여기선 +$5,330(최악)으로 찍혔지만 전체 재시뮬에서는 "
+                          "끄면 2021-26 −$9,590 이었다 (2026-11-28 검증). 판단은 전체 재시뮬로 한다"),
             "안내": ("+ 면 막아서 이득. 기본 위험 기준(크기 배수 제외). 28봉 안 지난 건 '진행중'. "
                    "봇이 같은 움직임을 실제로 잡았거나 이미 포지션을 들고 있던 신호는 누적에서 뺀다")}
 
