@@ -16587,6 +16587,7 @@ def _m3_html():
                 dcol = _H1_C["up"] if g["up"] else _H1_C["dn"]
                 frac = (min(1.0, (g["dist"] or 0) / (2 * (cf["farmin"] or 1.0)))
                         if g["dist"] is not None else 0.0)
+                _dtxt = "—" if g["dist"] is None else f"{g['dist']:.2f}"
                 o.append(
                     f'<tr><td style="padding:8px 10px;background:{bg};border-left:3px solid {bd};'
                     f'border-bottom:2px solid #fff;white-space:nowrap;vertical-align:top;">'
@@ -16597,7 +16598,9 @@ def _m3_html():
                     f'white-space:nowrap;vertical-align:top;">'
                     f'{_h1_bar_html(frac, dcol, w=150, thr=0.5)}'
                     f'<span style="font-size:11px;color:{_H1_C["sub"]};">거리 '
-                    f'{"—" if g["dist"] is None else f"{g['dist']:.2f}"}</span></td>'
+                    # [2026-11-29] Render 는 python 3.11 — f-string 안에서 같은 따옴표를
+                    #   못 쓴다(PEP 701 은 3.12 부터). 중첩 f-string 대신 미리 만들어 둔다.
+                    f'{_dtxt}</span></td>'
                     f'<td style="padding:8px 10px 8px 0;background:{bg};'
                     f'border-bottom:2px solid #fff;vertical-align:top;">'
                     f'<b style="color:{bd if okg else _H1_C["ink"]};">'
