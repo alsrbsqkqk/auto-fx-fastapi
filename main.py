@@ -15892,7 +15892,7 @@ def _h1_email_html(today, cfg, body, s):
         f'누적 {tot:+,.0f}$</div>'
         f'<div style="font:13px system-ui,sans-serif;color:{_H1_C["sub"]};margin:2px 0 0;">'
         f'{s.get("거래", 0)}건 · 거래당 위험 ${cfg["risk"]:,.0f}</div>'
-        f'{_h1_sig_html(cfg)}{_h1_ema_html(cfg)}'
+        f'{_h1_sig_html(cfg)}{_h1_ema_html(cfg)}{_m3_mail_safe()}'
         f'<h3 style="font:600 15px/1.4 system-ui,sans-serif;color:{_H1_C["ink"]};margin:24px 0 6px;">'
         f'전체 보고서</h3>'
         f'<pre style="font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;color:{_H1_C["ink"]};'
@@ -16371,10 +16371,306 @@ def _m3_mail_lines():
                      + (f" — {r['사유']}" if r["사유"] != "통과" else ""))
         if _M3_STATE.get("log"):
             L.append(f"  최근 로그: {_M3_STATE['log'][-1]}")
+        # [2026-11-29] 문 상태 — "돌파가 나면 들어갈 수 있나"
+        try:
+            for g in (_m3_gate_now(cfg) or []):
+                L.append(f"    {g['쌍']}: {g['dir']} 방향만 · 거리 "
+                         + ("—" if g["dist"] is None else f"{g['dist']:.2f}")
+                         + ("  ✅ 문 열림" if not g["blocks"]
+                            else "  ⛔ " + " + ".join(g["blocks"])))
+        except Exception:
+            pass
         L.append("")
+        # [2026-11-29] 엔 추세 설명 — 지금 상태와 언제 벌 걸로 기대하는가
+        try:
+            L += _m3_yen_lines()
+        except Exception:
+            pass
         return L
     except Exception as e:
         return [f"■ M30-DON: 요약 실패 ({str(e)[:60]}) — H24 에는 영향 없음", ""]
+
+
+def _m3_yen_lines():
+    """엔 추세 설명 (텍스트판). HTML 쪽과 같은 숫자를 쓴다."""
+    r = _m3_regime()
+    if not r:
+        return []
+    cf = _m3_cfg()
+    _hc = _h1_cfg()
+    _td = f"{_h1_dt.now(_H1_NY):%Y-%m-%d}"
+    fom = [f for f in (_hc.get("fomc") or []) if f >= _td][:1]
+    boj = [f for f in (_hc.get("boj") or []) if f >= _td][:1]
+
+    def n(v, suf="%"):
+        return "—" if v is None else f"{v:+.1f}{suf}"
+
+    return [
+        f"■ 엔 추세 — M30 이 돈 버는 조건 : {r['lab']}  ({r['note']})",
+        f"  USD/JPY {r['px']:.3f} · 60일 {n(r['d60'])} · 1년 {n(r['d252'])} · "
+        f"추세효율 {r['eff']:.2f} (1=직선, 0=제자리)",
+        f"  미·일 금리차 " + ("—" if r["gap"] is None else f"{abs(r['gap']):.2f}%p")
+        + " · 일봉 200EMA 거리 "
+        + ("—" if r["dist"] is None else f"{r['dist']:.2f}")
+        + f" (M30 문턱 {cf['farmin']:g})",
+        "",
+        "  [왜 추세가 있어야 버나]",
+        "  M30 은 24시간 최고가를 뚫으면 사는 전략이다. 뚫고 나서 계속 가야 이긴다.",
+        "  가격이 며칠씩 한 방향으로 가는 이유는 USD/JPY 에서 거의 항상 미·일 금리차 하나다.",
+        "  실측: 2022년 금리차 폭발 → 연 +13.7% → 건당 +0.155R",
+        "        2025년 금리차 정체 → 연 −0.5%  → 건당 −0.052R",
+        "        |연변동| ↔ 건당성적 상관 +0.709",
+        "",
+        "  [언제 벌 걸로 기대하나] — 금리차가 한쪽으로 움직이기 시작할 때",
+        "  ① 연준이 더 빨리 올린다    → 금리차 벌어짐 → USD/JPY 위로 추세",
+        "  ② 일본은행이 더 빨리 올린다 → 금리차 좁혀짐 → USD/JPY 아래로 추세",
+        "  ③ 160 근처 일본 재무성 개입 → 급격한 한방향 (추세이긴 하나 위험하다)",
+        "  M30 은 방향을 안 가린다. 위로 가도 아래로 가도 번다 — 갇혀 있는 게 문제다.",
+        "  다음 분기점: " + (f"FOMC {fom[0]}" if fom else "")
+        + (f" · 일본은행 {boj[0]}" if boj else ""),
+        "",
+        f"  [지금 할 일] 없다. 거리가 문턱({cf['farmin']:g}) 밑이면 봇이 알아서 안 들어간다 —",
+        "  기다리는 일을 거리 필터가 한다.",
+        ""]
+
+
+# ───────────── M30 메일 시각화 + 엔 추세 설명 (2026-11-29) ─────────────
+#  왜: 형님 요청 — 매일 오는 메일에 M30 도 눈에 보이게, 그리고 "엔 추세" 가 지금
+#      어떤 상태이고 어떤 상황에서 돈을 벌 걸로 기대하는지 글로 설명해 달라고.
+#  어떻게: 숫자는 **전부 그 시점 실데이터로 계산한다** (하드코딩한 전망 문구는 안 넣는다).
+#      판정 근거만 백테스트 실측값이다: |USD/JPY 연변동| ↔ M30 건당성적 상관 +0.709.
+
+def _m3_regime():
+    """엔 추세가 있나 = M30 의 '먹이' 가 있나. 실데이터로 재서 돌려준다.
+    M30 은 돌파추종이라 가격이 며칠씩 한 방향으로 가야 번다.
+    실측(2019-2026): |USD/JPY 연변동| ↔ M30 평균R 상관 +0.709.
+      2022 연 +13.7% → 평균R +0.155 / 2025 연 −0.5% → 평균R −0.052"""
+    try:
+        hit = _H1_DCACHE.get("USD_JPY")
+        dc = hit[1] if hit else None
+        if dc is None or len(dc) < 260:
+            return None
+        px = float(dc.iloc[-1])
+
+        def chg(n):
+            return 100.0 * (px / float(dc.iloc[-1 - n]) - 1.0) if len(dc) > n else None
+
+        d60, d252 = chg(60), chg(252)
+        seg = dc.iloc[-61:]
+        moved = float(seg.diff().abs().sum())
+        eff = (abs(float(seg.iloc[-1]) - float(seg.iloc[0])) / moved) if moved > 0 else 0.0
+        a = abs(d252 or 0.0)
+        if a >= 8:
+            lab, col, note = "추세 있음", "up", "M30 이 벌기 좋은 장이다"
+        elif a >= 3:
+            lab, col, note = "미약", "sub", "조금 번다 — 거리 필터가 나쁜 구간을 걸러주고 있다"
+        else:
+            lab, col, note = "없음 (대기)", "dn", "돌파가 전부 속임수가 되는 구간이다"
+        tr = (_H1_STATE.get("trend") or {}).get("USD_JPY") or {}
+        return {"px": px, "d60": d60, "d252": d252, "eff": eff, "lab": lab, "col": col,
+                "note": note, "gap": (_H1_FINCACHE.get("gap") or {}).get("USD_JPY"),
+                "dist": tr.get("dist"), "up": tr.get("up")}
+    except Exception:
+        return None
+
+
+def _m3_gate_now(cfg):
+    """지금 각 쌍이 M30 문을 통과할 수 있는 상태인가. 돌파가 났다고 가정했을 때의 판정이다.
+    (돌파 자체는 가격이 돈치안을 뚫어야 생긴다 — 이 표는 '뚫리면 들어갈 수 있나' 다)"""
+    out = []
+    tr = _H1_STATE.get("trend") or {}
+    try:
+        cd = _h1_carry_dirs(_h1_cfg()) if cfg["use_carry"] else {}
+    except Exception:
+        cd = {}
+    for k in cfg["pairs"]:
+        t = tr.get(k) or {}
+        up = t.get("up"); dist = t.get("dist")
+        c = cd.get(k, 0)
+        blocks = []
+        if cfg["farmin"] > 0 and dist is not None and dist < cfg["farmin"]:
+            blocks.append(f"횡보 (거리 {dist:.1f} < {cfg['farmin']:g})")
+        if cfg["use_carry"] and up is not None and c and ((1 if up else -1) != c):
+            blocks.append("금리방향 ≠ 추세방향 (원천봉쇄)")
+        out.append({"쌍": k, "up": up, "dist": dist, "carry": c, "blocks": blocks,
+                    "dir": ("매수" if up else "매도") if up is not None else "?"})
+    return out
+
+
+def _m3_yen_html():
+    """엔 추세 설명 — 지금 상태 + 언제 벌 걸로 기대하는가."""
+    r = _m3_regime()
+    if not r:
+        return ""
+    cf = _m3_cfg()
+    col = _H1_C.get(r["col"], _H1_C["sub"])
+    chip = (f'<span style="display:inline-block;background:'
+            f'{_H1_C["upl"] if r["col"] == "up" else (_H1_C["dnl"] if r["col"] == "dn" else _H1_C["line"])};'
+            f'color:{col};font:600 12px system-ui,sans-serif;padding:2px 9px;'
+            f'border-radius:10px;">{_h1_esc(r["lab"])}</span>')
+    _hc = _h1_cfg()
+    _td = f"{_h1_dt.now(_H1_NY):%Y-%m-%d}"
+    fom = [f for f in (_hc.get("fomc") or []) if f >= _td][:1]
+    boj = [f for f in (_hc.get("boj") or []) if f >= _td][:1]
+
+    def num(v, suf="", d=1):
+        return "—" if v is None else f"{v:+.{d}f}{suf}"
+
+    rows = [("USD/JPY 현재", f'{r["px"]:.3f}'),
+            ("최근 60일 변동", num(r["d60"], "%")),
+            ("최근 1년 변동", f'<b style="color:{col};">{num(r["d252"], "%")}</b>'),
+            ("추세 효율 (60일)", f'{r["eff"]:.2f}  <span style="color:{_H1_C["sub"]};">'
+                             f'(1 = 직선, 0 = 제자리걸음)</span>'),
+            ("미·일 금리차", "—" if r["gap"] is None else f'{abs(r["gap"]):.2f}%p'),
+            ("일봉 200EMA 거리", "—" if r["dist"] is None else
+             f'{r["dist"]:.2f} <span style="color:{_H1_C["sub"]};">'
+             f'(M30 문턱 {cf["farmin"]:g})</span>')]
+    tb = "".join(
+        f'<tr><td style="padding:5px 12px 5px 0;color:{_H1_C["sub"]};white-space:nowrap;">'
+        f'{_h1_esc(a)}</td><td style="padding:5px 0;">{b}</td></tr>' for a, b in rows)
+    return (
+        f'<h3 style="font:600 15px/1.4 system-ui,sans-serif;color:{_H1_C["ink"]};'
+        f'margin:26px 0 4px;">엔 추세 — M30 이 돈 버는 조건  {chip}</h3>'
+        f'<div style="font:12px/1.6 system-ui,sans-serif;color:{_H1_C["sub"]};margin:0 0 10px;">'
+        f'<b style="color:{col};">{_h1_esc(r["note"])}</b></div>'
+        f'<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;'
+        f'font:13px/1.45 system-ui,sans-serif;color:{_H1_C["ink"]};">{tb}</table>'
+        f'<div style="font:12px/1.7 system-ui,sans-serif;color:{_H1_C["ink"]};'
+        f'background:{_H1_C["blk"]};border:1px solid {_H1_C["line"]};border-radius:6px;'
+        f'padding:11px 13px;margin:12px 0 0;">'
+        f'<b>왜 추세가 있어야 버나</b><br>'
+        f'M30 은 24시간 최고가를 뚫으면 사는 전략이다. 뚫고 나서 <b>계속 가야</b> 이긴다. '
+        f'가격이 며칠씩 한 방향으로 가는 이유는 USD/JPY 에서 거의 항상 <b>미·일 금리차</b> 하나다. '
+        f'돈은 금리 높은 쪽으로 흐른다.<br>'
+        f'<span style="color:{_H1_C["sub"]};">실측 — 2022년 금리차 폭발 → 연 +13.7% → 건당 +0.155R · '
+        f'2025년 금리차 정체 → 연 −0.5% → 건당 −0.052R · '
+        f'|연변동| ↔ 건당성적 상관 <b>+0.709</b></span>'
+        f'<br><br><b>언제 벌 걸로 기대하나</b> — 금리차가 <b>한쪽으로 움직이기 시작할 때</b>다<br>'
+        f'① 연준이 더 빨리 올린다 → 금리차 벌어짐 → USD/JPY <b>위로</b> 추세<br>'
+        f'② 일본은행이 더 빨리 올린다 → 금리차 좁혀짐 → USD/JPY <b>아래로</b> 추세<br>'
+        f'③ 160 근처에서 일본 재무성 개입 → 급격한 한방향 (추세이긴 하나 <b>위험하다</b>)<br>'
+        f'<b>M30 은 방향을 안 가린다.</b> 위로 가도 아래로 가도 똑같이 번다 — '
+        f'<b>갇혀 있는 게</b> 문제다.<br>'
+        f'<span style="color:{_H1_C["sub"]};">다음 분기점: '
+        f'{"FOMC " + _h1_esc(fom[0]) if fom else ""}'
+        f'{" · 일본은행 " + _h1_esc(boj[0]) if boj else ""}</span>'
+        f'<br><br><b>지금 할 일: 없다.</b> 거리가 문턱({cf["farmin"]:g}) 밑이면 '
+        f'봇이 알아서 안 들어간다 — 기다리는 일을 거리 필터가 한다.</div>')
+
+
+def _m3_html():
+    """M30 구역 — 설정·문 상태·오늘 돌파·누적. 터지면 빈 문자열(메일은 그대로 나간다)."""
+    try:
+        cf = _m3_cfg()
+        if not cf["live"]:
+            return ""
+        today = f"{_h1_dt.now(_H1_NY):%Y-%m-%d}"
+        sg = [x for x in (_M3_STATE.get("sig") or []) if str(x["시각"]).startswith(today)]
+        ocol = _H1_C["up"] if cf["orders"] else _H1_C["dn"]
+        o = [f'<h3 style="font:600 15px/1.4 system-ui,sans-serif;color:{_H1_C["ink"]};'
+             f'margin:26px 0 4px;">M30-DON (30분봉 돈치안 돌파) '
+             f'<span style="font:600 12px system-ui,sans-serif;color:{ocol};">'
+             f'주문 {"켜짐" if cf["orders"] else "꺼짐"}</span></h3>'
+             f'<div style="font:12px/1.6 system-ui,sans-serif;color:{_H1_C["sub"]};margin:0 0 10px;">'
+             f'거래당 ${cf["risk"]:,.0f} · 돈치안 {cf["don"]}봉 · 손절 {cf["slm"]:g}ATR · '
+             f'보유 {cf["maxbars"]}봉({cf["maxbars"] / 2:g}시간) · 추세확립 거리≥{cf["farmin"]:g} · '
+             f'{_h1_esc(" · ".join(cf["pairs"]))}<br>'
+             f'H24 와 <b>별개 경로</b>로 돈다 — 한쪽이 멈춰도 다른 쪽은 계속 간다.</div>']
+        # ① 문 상태
+        gates = _m3_gate_now(cf)
+        if gates:
+            o.append(f'<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;'
+                     f'width:100%;font:13px/1.45 system-ui,sans-serif;color:{_H1_C["ink"]};">')
+            for g in gates:
+                okg = not g["blocks"]
+                bg, bd = ((_H1_C["ok"], _H1_C["okb"]) if okg else (_H1_C["blk"], _H1_C["blkb"]))
+                dcol = _H1_C["up"] if g["up"] else _H1_C["dn"]
+                frac = (min(1.0, (g["dist"] or 0) / (2 * (cf["farmin"] or 1.0)))
+                        if g["dist"] is not None else 0.0)
+                o.append(
+                    f'<tr><td style="padding:8px 10px;background:{bg};border-left:3px solid {bd};'
+                    f'border-bottom:2px solid #fff;white-space:nowrap;vertical-align:top;">'
+                    f'<b>{_h1_esc(g["쌍"])}</b><br>'
+                    f'<span style="color:{dcol};font-weight:600;font-size:12px;">'
+                    f'{_h1_esc(g["dir"])} 방향만</span></td>'
+                    f'<td style="padding:8px 10px;background:{bg};border-bottom:2px solid #fff;'
+                    f'white-space:nowrap;vertical-align:top;">'
+                    f'{_h1_bar_html(frac, dcol, w=150, thr=0.5)}'
+                    f'<span style="font-size:11px;color:{_H1_C["sub"]};">거리 '
+                    f'{"—" if g["dist"] is None else f"{g['dist']:.2f}"}</span></td>'
+                    f'<td style="padding:8px 10px 8px 0;background:{bg};'
+                    f'border-bottom:2px solid #fff;vertical-align:top;">'
+                    f'<b style="color:{bd if okg else _H1_C["ink"]};">'
+                    f'{"✅ 돌파 나면 진입" if okg else "⛔ 돌파 나도 막힘"}</b><br>'
+                    f'<span style="font-size:12px;color:{_H1_C["sub"]};">'
+                    f'{_h1_esc(" + ".join(g["blocks"])) if g["blocks"] else "문 열려 있다"}'
+                    f'</span></td></tr>')
+            o.append('</table>'
+                     f'<div style="font:11px/1.5 system-ui,sans-serif;color:{_H1_C["sub"]};'
+                     f'margin:6px 0 0;">이 표는 "돌파가 나면 들어갈 수 있나" 다. '
+                     f'돌파 자체는 가격이 돈치안 {cf["don"]}봉 고/저를 뚫어야 생긴다.</div>')
+        # ② 오늘 돌파
+        o.append(f'<div style="font:600 13px system-ui,sans-serif;color:{_H1_C["ink"]};'
+                 f'margin:14px 0 6px;">오늘 돌파 신호 {len(sg)}건</div>')
+        if sg:
+            o.append(f'<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;'
+                     f'width:100%;font:13px/1.45 system-ui,sans-serif;color:{_H1_C["ink"]};">')
+            for x in sg[-10:]:
+                okg = (x["사유"] == "통과")
+                bg, bd = ((_H1_C["ok"], _H1_C["okb"]) if okg else (_H1_C["blk"], _H1_C["blkb"]))
+                dcol = _H1_C["up"] if x["방향"] == "매수" else _H1_C["dn"]
+                o.append(
+                    f'<tr><td style="padding:7px 10px;background:{bg};border-left:3px solid {bd};'
+                    f'border-bottom:2px solid #fff;white-space:nowrap;vertical-align:top;">'
+                    f'<b>{_h1_esc(str(x["시각"])[5:])}</b><br>'
+                    f'<span style="font-size:12px;">{_h1_esc(x["통화"])}</span> '
+                    f'<span style="color:{dcol};font-weight:600;font-size:12px;">'
+                    f'{_h1_esc(x["방향"])}</span></td>'
+                    f'<td style="padding:7px 10px;background:{bg};border-bottom:2px solid #fff;'
+                    f'vertical-align:top;">{_h1_esc(x["결과"])}<br>'
+                    f'<span style="font-size:12px;color:{_H1_C["sub"]};">'
+                    f'{_h1_esc(x["사유"])} · 거리 {_h1_esc(x["i"].get("거리", "—"))} · '
+                    f'거래량비 {_h1_esc(x["i"].get("거래량비", "—"))}</span></td></tr>')
+            o.append('</table>')
+        else:
+            o.append(f'<div style="font:13px system-ui,sans-serif;color:{_H1_C["sub"]};">'
+                     f'없음 — 돈치안 {cf["don"]}봉 고/저를 뚫은 봉이 없었다 '
+                     f'(주말·휴장이면 정상이다)</div>')
+        # ③ 누적
+        try:
+            rows = _h1_rows(_M3_TAB_LIVE, _M3_HEAD_LIVE) or []
+            mine = [x for x in rows if str(x.get("키", "")).startswith(_M3_KEYP)]
+            if mine:
+                tot = sum(float(x.get("합계$") or 0) for x in mine)
+                win = sum(1 for x in mine if float(x.get("합계$") or 0) > 0)
+                tc = _H1_C["up"] if tot >= 0 else _H1_C["dn"]
+                o.append(f'<div style="font:13px system-ui,sans-serif;color:{_H1_C["ink"]};'
+                         f'margin:12px 0 0;">누적 <b style="color:{tc};">{tot:+,.0f}$</b> · '
+                         f'{len(mine)}건 · 승률 {100 * win / len(mine):.0f}%</div>')
+            else:
+                o.append(f'<div style="font:13px system-ui,sans-serif;color:{_H1_C["sub"]};'
+                         f'margin:12px 0 0;">아직 닫힌 M30 거래 없음</div>')
+        except Exception:
+            pass
+        if _M3_STATE.get("log"):
+            o.append(f'<div style="font:11px system-ui,sans-serif;color:{_H1_C["sub"]};'
+                     f'margin:4px 0 0;">최근 로그: {_h1_esc(_M3_STATE["log"][-1])}</div>')
+        return "".join(o)
+    except Exception as e:
+        return (f'<div style="font:12px system-ui,sans-serif;color:{_H1_C["sub"]};'
+                f'margin:20px 0 0;">M30 구역 생성 실패 ({_h1_esc(str(e)[:70])}) — '
+                f'아래 전체 보고서에는 그대로 들어 있다</div>')
+
+
+def _m3_mail_safe():
+    """메일 조립부에서 부르는 단일 창구. 어떤 예외도 메일을 막지 못한다."""
+    out = ""
+    for f in ("_m3_html", "_m3_yen_html"):
+        try:
+            out += (globals().get(f) or (lambda: ""))() or ""
+        except Exception:
+            continue
+    return out
 
 
 # ═══════════════ Kalshi 금 15분 예측시장 수집기 (2026-11-25) ═══════════════
