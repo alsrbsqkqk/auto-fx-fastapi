@@ -15641,6 +15641,10 @@ def _h1_email_body(today, cfg):
         L += [f"■ 변동성 하한: ATR14 가 스프레드의 {cfg['atrmin']:g}배 미만이면 진입 안 함", ""]
     if cfg["postf"]:
         L += [f"■ FOMC 발표 직후 {cfg['postf']:g}시간은 진입하지 않음 (발표 전 24시간은 위험 2배 그대로)", ""]
+    try:                                                          # [2026-11-29] M30 구역
+        L += _h1_timeout(_m3_mail_lines, 25, ["■ M30-DON: 시간초과", ""], "M30메일") or []
+    except Exception as _e:
+        L += [f"■ M30-DON: 실패 ({str(_e)[:60]}) — H24 에는 영향 없음", ""]
     _dead = _h1_deadlock(cfg)                                     # [2026-11-28]
     if _dead:
         L.append(f"■ ⛔ 거래가 원천 봉쇄된 통화쌍 {len(_dead)}개 — 금리 방향과 일봉 추세가 서로 반대다")
@@ -15930,6 +15934,416 @@ def _h1_email_check(now, cfg):
     except Exception:
         pass
     _h1_log(f"요약 메일 {'보냄' if _h1_send(today) else '실패'}")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 🟪 M30-DON — 30분봉 돈치안 돌파 전략 (2026-11-29 추가)
+#
+#  H24 와 **완전히 분리된 경로**다. 상태·잠금·예외처리·시트 탭이 전부 따로다.
+#  이 블록 안에서 무슨 일이 나도 H24 주문에는 영향이 없다 (모든 호출이 try 로 감싸져 있다).
+#
+#  전략 (2026-11-29 확정)
+#   진입   : 30분봉 종가가 돈치안 48봉 상단 돌파 → 매수 / 하단 돌파 → 매도
+#   필터   : ① 일봉 200EMA 방향과 일치  ② 금리 받는 방향만  ③ 거래량 > EMA20
+#            ※ 12시·금요일·쌍별 금지시간은 쓰지 않는다 (M30 에서는 성적을 깎았다)
+#   손절   : 2.0 × ATR14(30분봉) · 익절 없음
+#   보유   : 28봉(14시간) 시간청산
+#   재진입 : 가격이 돈치안 중앙선을 지나야 같은 방향 재진입
+#   위험   : 건당 $150 (H24 는 $200 그대로)
+#
+#  검증 (M30 4쌍, 설계 2019-2023 / 검증 2024-2026)
+#   · 손절폭·돈치안·보유상한 격자 27칸이 전부 플러스, 거의 전부 4/4쌍 = 넓은 고원
+#   · 비용 0 으로 둔 gross 가 2SE 를 넘는다 (설계 +0.271 / 2SE 0.144)
+#   · 무작위 진입 대비 99.3%
+#   ⚠️ 단 **28봉·$150 조합은 84봉·$100 보다 약하다**:
+#      28봉 검증셋 부트스트랩 75.3% (84봉은 95.6%) · 합산 셔플낙폭 50%NAV (84봉 43%)
+#      · 28봉에서는 EUR_USD 가 평균R -0.013 으로 마이너스다
+#      → 바꾸고 싶으면 재배포 없이 M30_MAXBARS=84 · M30_RISK_USD=100 으로 고치면 된다
+#
+#  OANDA 제약 (중요)
+#   US 계좌는 NFA FIFO 라 같은 통화쌍에 중복 포지션을 못 연다. H24 와 M30 이
+#   **같은 openTrades 를 보고 판단**하므로 어느 쪽이 먼저 들어갔든 상대가 알아서 건너뛴다.
+#   별도 조율 코드가 필요 없다. 실측: H24 가 M30 때문에 잃는 신호는 8/470 건(1.7%),
+#   M30 이 H24 에 막히는 건 133/1,562 건(8.5%) — 값은 M30 이 치른다.
+# ═══════════════════════════════════════════════════════════════════
+
+_M3_PAIRS = ("USD_JPY", "EUR_USD", "EUR_JPY", "AUD_JPY")
+_M3_KEYP = "M30-"
+_M3_TAB_ORD = "M30_주문"
+_M3_TAB_LIVE = "M30_실주문"
+_M3_TAB_SIG = "M30_신호"
+_M3_HEAD_ORD = ["키", "통화", "방향", "주문시각", "수량", "체결가", "거래ID", "손절pip", "결과"]
+_M3_HEAD_LIVE = ["키", "통화", "방향", "진입시각", "수량", "체결가", "청산시각", "청산가",
+                 "실현손익$", "스왑$", "합계$", "기록시각"]
+_M3_HEAD_SIG = ["키", "시각ET", "통화", "방향", "결과", "차단사유", "돈치안상단", "돈치안하단",
+                "중앙선", "종가", "ATR14pip", "거래량비", "일봉추세", "금리방향", "기록시각"]
+_M3_LOCK = _h1_threading.Lock()
+_M3_STATE = {"last_bar": None, "ord": None, "rec_live": None, "armed": {}, "log": [],
+             "sig": [], "last_sheet": None}
+_M3_CACHE = {}
+
+
+def _m3_log(msg):
+    s = f"{_h1_dt.now(_H1_NY):%m-%d %H:%M} {msg}"
+    _M3_STATE["log"] = (_M3_STATE["log"] + [s])[-40:]
+    print(f"[M30] {msg}")
+
+
+def _m3_cfg():
+    """M30 전용 설정. H24 설정과 **공유하지 않는다** (하나를 꺼도 다른 쪽이 안 멈춘다)."""
+    g = _h1_os.environ.get
+
+    def on(k, d="on"):
+        return str(g(k, d)).strip().lower() in ("on", "1", "true", "yes")
+    return {
+        "live": on("M30_LIVE", "on"),           # 계산 자체
+        "orders": on("M30_ORDERS", "off"),      # ★ 기본 off — 켜야 주문이 나간다
+        "risk": float(g("M30_RISK_USD", "150")),
+        "don": int(float(g("M30_DON", "48"))),
+        "slm": float(g("M30_SL_ATR", "2.0")),
+        "maxbars": int(float(g("M30_MAXBARS", "28"))),
+        "volk": float(g("M30_VOL_K", "1.0")),
+        "use_vol": on("M30_USE_VOL", "on"),
+        "use_ema": on("M30_USE_EMA", "on"),
+        "use_carry": on("M30_USE_CARRY", "on"),
+        "usd_cap": int(float(g("M30_USD_CAP", "2") or 0)),
+        "sheet": on("M30_SHEET", "on"),
+        "stop_nav": float(g("H24_STOP_NAV", "0") or 0),   # 중단선은 H24 와 공유 (계좌가 하나다)
+        "account": g("OANDA_ACCOUNT_ID") or g("OANDA_ACCOUNT") or "",
+    }
+
+
+def _m3_fetch(instr):
+    """30분봉. H24 캐시(_H1_CACHE)와 **완전히 별개**다."""
+    df = _M3_CACHE.get(instr)
+    have = df is not None and not df.empty
+    frm = df.index[-1] if have else (_h1_dt.now(_H1_NY) - _h1_pd.Timedelta(days=60))
+    rows = []
+    for _ in range(6):
+        params = {"granularity": "M30", "price": "M", "count": 5000,
+                  "from": _h1_pd.Timestamp(frm).tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ")}
+        if have or rows:
+            params["includeFirst"] = "false"
+        code, j = _h1_api("GET", f"/v3/instruments/{instr}/candles", params=params)
+        if code != 200:
+            raise RuntimeError(f"M30 캔들 {code} {str(j)[:100]}")
+        cs = j.get("candles", [])
+        done = [c for c in cs if c.get("complete")]
+        rows += [(c["time"], float(c["mid"]["o"]), float(c["mid"]["h"]),
+                  float(c["mid"]["l"]), float(c["mid"]["c"]), float(c.get("volume") or 0))
+                 for c in done]
+        if len(cs) < 5000 or not done:
+            break
+        frm = _h1_pd.Timestamp(done[-1]["time"]).tz_convert(_H1_NY)
+    if rows:
+        new = _h1_pd.DataFrame(rows, columns=["t", "o", "h", "l", "c", "v"])
+        new.index = _h1_pd.to_datetime(new.t, utc=True).dt.tz_convert(_H1_NY)
+        new = new.drop(columns=["t"])
+        df = new if not have else _h1_pd.concat([df, new])
+        df = df[~df.index.duplicated(keep="last")].sort_index().tail(4000)
+        _M3_CACHE[instr] = df
+    return _M3_CACHE.get(instr)
+
+
+def _m3_signal(instr, df, dc, cfg, cdir):
+    """마지막 완성봉에서 진입 신호가 있나. 반환: dict 또는 None, 그리고 기록용 사유."""
+    o = df["o"].values.astype(float); h = df["h"].values.astype(float)
+    l = df["l"].values.astype(float); c = df["c"].values.astype(float)
+    v = df["v"].values.astype(float)
+    n = len(c)
+    don = cfg["don"]
+    if n < max(don + 60, 260):
+        return None, "봉 부족"
+    pc = _h1_np.r_[c[0], c[:-1]]
+    A = _h1_wilder(_h1_np.maximum(h - l, _h1_np.maximum(abs(h - pc), abs(l - pc))), 14)
+    i = n - 1
+    if _h1_np.isnan(A[i]) or A[i] <= 0:
+        return None, "ATR 없음"
+    up = _h1_pd.Series(h).rolling(don).max().shift(1).values
+    dn = _h1_pd.Series(l).rolling(don).min().shift(1).values
+    if _h1_np.isnan(up[i]) or _h1_np.isnan(dn[i]):
+        return None, "돈치안 없음"
+    mid = (up[i] + dn[i]) / 2
+    vm = _h1_pd.Series(v).ewm(span=20, adjust=False).mean().values
+    # 재진입 잠금: 가격이 중앙선을 지나면 다시 무장
+    a = _M3_STATE["armed"].setdefault(instr, {"L": True, "S": True})
+    if c[i] <= mid: a["L"] = True
+    if c[i] >= mid: a["S"] = True
+    sd = 0
+    if c[i] > up[i] and a["L"]: sd = 1
+    elif c[i] < dn[i] and a["S"]: sd = -1
+    info = {"상단": float(up[i]), "하단": float(dn[i]), "중앙": float(mid),
+            "종가": float(c[i]), "atr": float(A[i]),
+            "거래량비": round(float(v[i] / vm[i]) if vm[i] else 0, 2)}
+    if not sd:
+        return None, None                                  # 돌파 자체가 없음 → 기록 안 함
+    why = []
+    # ① 일봉 200EMA 방향
+    dup = None
+    if dc is not None and len(dc) >= 220:
+        e = dc.ewm(span=_H1_EMA_D, adjust=False).mean()
+        dup = bool(dc.iloc[-1] > e.iloc[-1])
+        if cfg["use_ema"] and dup != (sd == 1):
+            why.append("일봉 200EMA 반대")
+    elif cfg["use_ema"]:
+        why.append("일봉 미확보")
+    # ② 금리 받는 방향
+    if cfg["use_carry"] and cdir and sd != cdir:
+        why.append("금리 내는 방향")
+    # ③ 거래량
+    if cfg["use_vol"] and not (v[i] > vm[i] * cfg["volk"]):
+        why.append("거래량 미달")
+    info.update(sd=sd, 일봉추세=("상승" if dup else ("하락" if dup is not None else "?")),
+                금리방향=("매수" if cdir > 0 else ("매도" if cdir < 0 else "모름")),
+                why=why)
+    return info, (" + ".join(why) if why else None)
+
+
+def _m3_open_count(cfg):
+    """OANDA 열린 거래. H24 와 **같은 것을 본다** → FIFO 중복이 자동으로 막힌다."""
+    code, j = _h1_api("GET", f"/v3/accounts/{cfg['account']}/openTrades")
+    if code != 200:
+        return None
+    return [t for t in j.get("trades", []) if float(t.get("currentUnits") or 0) != 0]
+
+
+def _m3_place(instr, info, cfg, now, trades):
+    pip, prec, _c = _H1_PAIRS[instr]
+    sd = info["sd"]
+    side_ko = "매수" if sd == 1 else "매도"
+    key = f"{_M3_KEYP}{instr}-{now:%Y%m%d%H%M}"
+    if _M3_STATE["ord"] and key in _M3_STATE["ord"]:
+        return None
+    if not cfg["orders"]:
+        _m3_log(f"{instr} {side_ko} 신호 (M30_ORDERS 가 off)")
+        return "주문 off"
+    # ★ 쌍 중복 — H24 가 들고 있어도 여기서 걸린다 (NFA FIFO)
+    if any(t.get("instrument") == instr for t in trades):
+        _m3_log(f"{instr} {side_ko} 신호 — 이미 열린 거래가 있어 건너뜀 (FIFO)")
+        return "쌍 중복"
+    if cfg["usd_cap"] > 0:
+        def _usd(ins, u):
+            b, q = ins.split("_")
+            s1 = 1 if u > 0 else -1
+            return s1 if b == "USD" else (-s1 if q == "USD" else 0)
+        cur = sum(_usd(t["instrument"], float(t.get("currentUnits") or 0)) for t in trades
+                  if t.get("instrument") in _H1_PAIRS)
+        if _usd(instr, sd) and abs(cur + _usd(instr, sd)) > cfg["usd_cap"]:
+            _m3_log(f"{instr} {side_ko} 신호 — 달러 노출 한도({cfg['usd_cap']})")
+            return "달러 한도"
+    if cfg["stop_nav"] > 0:
+        code, j = _h1_api("GET", f"/v3/accounts/{cfg['account']}/summary")
+        nav = float(((j or {}).get("account") or {}).get("NAV") or 0) if code == 200 else None
+        if nav is None:
+            return "계좌 조회 실패"
+        if nav < cfg["stop_nav"]:
+            _m3_log(f"{instr} {side_ko} 신호 — 순자산 ${nav:,.0f} < 중단선, 주문 안 함")
+            return "중단선"
+    dist = cfg["slm"] * info["atr"]
+    if instr.endswith("_USD"):
+        units = cfg["risk"] / dist
+    elif instr == "USD_JPY":
+        units = cfg["risk"] * info["종가"] / dist
+    else:
+        uj = _H1_CACHE.get("USD_JPY")
+        if uj is None or not len(uj):
+            return "USD/JPY 가격 없음"
+        units = cfg["risk"] * float(uj["c"].iloc[-1]) / dist
+    units = int(min(units, 300000))
+    if units <= 0:
+        return "수량 0"
+    body = {"order": {"type": "MARKET", "instrument": instr, "units": str(sd * units),
+                      "timeInForce": "FOK", "positionFill": "DEFAULT",
+                      "stopLossOnFill": {"distance": f"{dist:.{prec}f}"}}}   # 익절 없음
+    code, j = _h1_api("POST", f"/v3/accounts/{cfg['account']}/orders",
+                      data=_h1_json.dumps(body))
+    fill = (j or {}).get("orderFillTransaction")
+    tid = ((fill or {}).get("tradeOpened") or {}).get("tradeID")
+    ok = code in (200, 201) and fill and tid
+    row = [key, instr, side_ko, f"{now:%Y-%m-%d %H:%M}", units,
+           float((fill or {}).get("price") or 0), str(tid or ""),
+           round(dist / pip, 1), "체결" if ok else f"실패 {code} {str(j)[:60]}"]
+    try:
+        _h1_append(_M3_TAB_ORD, _M3_HEAD_ORD, [row])
+    except Exception as e:
+        _m3_log(f"주문 기록 실패: {str(e)[:60]}")
+    if _M3_STATE["ord"] is None:
+        _M3_STATE["ord"] = {}
+    _M3_STATE["ord"][key] = dict(zip(_M3_HEAD_ORD, row))
+    if ok:
+        _M3_STATE["armed"].setdefault(instr, {"L": True, "S": True})["L" if sd == 1 else "S"] = False
+        _m3_log(f"✅ {instr} {side_ko} {units:,}단위 @ {float(fill.get('price')):.{prec}f} "
+                f"손절 {dist / pip:.1f}pip")
+        return "체결"
+    _m3_log(f"❌ {instr} {side_ko} 주문 실패 {code}: {str(j)[:100]}")
+    return "주문 실패"
+
+
+def _m3_time_exit(cfg, trades):
+    """28봉(14시간) 지난 M30 거래를 닫는다. H24 거래는 **건드리지 않는다**."""
+    if not trades or _M3_STATE["ord"] is None:
+        return
+    now = _h1_dt.now(_H1_NY)
+    byid = {str(v.get("거래ID")): v for v in _M3_STATE["ord"].values() if v.get("거래ID")}
+    hold = _h1_pd.Timedelta(minutes=30 * cfg["maxbars"])
+    for t in trades:
+        tid = str(t.get("id"))
+        rec = byid.get(tid)
+        if not rec:
+            continue                                        # M30 이 낸 거래가 아니다 → 손대지 않는다
+        try:
+            opened = _h1_pd.Timestamp(rec["주문시각"], tz=_H1_NY)
+        except Exception:
+            continue
+        if now - opened < hold:
+            continue
+        code, j = _h1_api("PUT", f"/v3/accounts/{cfg['account']}/trades/{tid}/close",
+                          data=_h1_json.dumps({"units": "ALL"}))
+        if code in (200, 201):
+            _m3_log(f"⏰ {rec['통화']} 시간청산 ({cfg['maxbars']}봉 = {cfg['maxbars'] / 2:g}시간)")
+        else:
+            _m3_log(f"⚠️ {rec['통화']} 시간청산 실패 {code}")
+
+
+def _m3_sig_rows(cfg, rows):
+    now = _h1_dt.now(_H1_NY)
+    return [[r["키"], r["시각"], r["통화"], r["방향"], r["결과"], r["사유"],
+             round(r["i"]["상단"], 5), round(r["i"]["하단"], 5), round(r["i"]["중앙"], 5),
+             round(r["i"]["종가"], 5), round(r["i"]["atr"] / _H1_PAIRS[r["통화"]][0], 1),
+             r["i"]["거래량비"], r["i"]["일봉추세"], r["i"]["금리방향"],
+             f"{now:%Y-%m-%d %H:%M}"] for r in rows]
+
+
+def _m3_tick(now):
+    """30분봉이 바뀔 때만 일한다. 전부 try 로 감싸져 있어 H24 에 영향이 없다."""
+    cfg = _m3_cfg()
+    if not cfg["live"]:
+        return
+    if not _M3_LOCK.acquire(blocking=False):
+        return
+    try:
+        bar = _h1_pd.Timestamp(now).floor("30min")
+        if _M3_STATE["last_bar"] == bar or now.minute % 30 < 1:
+            return
+        if _M3_STATE["ord"] is None:
+            try:
+                ro = _h1_rows(_M3_TAB_ORD, _M3_HEAD_ORD)
+                _M3_STATE["ord"] = {r["키"]: r for r in (ro or [])}
+            except Exception:
+                _M3_STATE["ord"] = {}
+        try:
+            cdirs = _h1_carry_dirs(_h1_cfg()) if cfg["use_carry"] else {}
+        except Exception as e:
+            _m3_log(f"금리 방향 조회 실패: {str(e)[:60]}"); cdirs = {}
+        trades = _m3_open_count(cfg)
+        if trades is None:
+            _m3_log("열린거래 조회 실패 — 이번 봉 건너뜀")
+            return
+        sig_rows = []
+        for instr in _M3_PAIRS:
+            try:
+                df = _m3_fetch(instr)
+                dc = _h1_fetch_daily(instr)
+            except Exception as e:
+                _m3_log(f"{instr} 캔들 실패: {str(e)[:80]}")
+                continue
+            if df is None or not len(df):
+                continue
+            info, why = _m3_signal(instr, df, dc, cfg, cdirs.get(instr, 0))
+            if info is None:
+                continue
+            res = why or ""
+            if not why:
+                r = _m3_place(instr, info, cfg, now, trades)
+                res = f"✅ {r}" if r == "체결" else f"⛔ {r}"
+            else:
+                res = "⛔ 막힘"
+            sig_rows.append({"키": f"{_M3_KEYP}{instr}-{now:%Y%m%d%H%M}",
+                             "시각": f"{now:%Y-%m-%d %H:%M}", "통화": instr,
+                             "방향": "매수" if info["sd"] == 1 else "매도",
+                             "결과": res, "사유": why or "통과", "i": info})
+        try:
+            _m3_time_exit(cfg, trades)
+        except Exception as e:
+            _m3_log(f"시간청산 예외: {str(e)[:80]}")
+        if sig_rows:
+            _M3_STATE["sig"] = (_M3_STATE["sig"] + sig_rows)[-200:]
+            if cfg["sheet"]:
+                try:
+                    _h1_timeout(lambda: _h1_append(_M3_TAB_SIG, _M3_HEAD_SIG,
+                                                   _m3_sig_rows(cfg, sig_rows)),
+                                20, None, "M30 신호기록")
+                except Exception as e:
+                    _m3_log(f"신호 기록 실패: {str(e)[:60]}")
+        _M3_STATE["last_bar"] = bar
+    except Exception as e:
+        _m3_log(f"tick 예외: {str(e)[:150]}")
+    finally:
+        _M3_LOCK.release()
+
+
+def _m3_sync_live(cfg):
+    """닫힌 M30 거래를 'M30_실주문' 탭에 기록. 하루 한 번."""
+    if not cfg["sheet"] or not _M3_STATE["ord"]:
+        return
+    today = _h1_dt.now(_H1_NY).date()
+    if _M3_STATE.get("last_sheet") == today:
+        return
+    code, j = _h1_api("GET", f"/v3/accounts/{cfg['account']}/trades",
+                      params={"state": "CLOSED", "count": 200})
+    if code != 200:
+        return
+    try:
+        have = {r["키"] for r in (_h1_rows(_M3_TAB_LIVE, _M3_HEAD_LIVE) or [])}
+    except Exception:
+        return
+    byid = {str(v.get("거래ID")): v for v in _M3_STATE["ord"].values() if v.get("거래ID")}
+    rows = []
+    for t in j.get("trades", []):
+        rec = byid.get(str(t.get("id")))
+        if not rec or rec["키"] in have:
+            continue
+        pl = float(t.get("realizedPL") or 0); fin = float(t.get("financing") or 0)
+        rows.append([rec["키"], rec["통화"], rec["방향"], rec["주문시각"], rec["수량"],
+                     rec["체결가"], str(t.get("closeTime") or "")[:16].replace("T", " "),
+                     float(t.get("averageClosePrice") or 0), round(pl, 2), round(fin, 2),
+                     round(pl + fin, 2), f"{_h1_dt.now(_H1_NY):%Y-%m-%d %H:%M}"])
+    if rows:
+        try:
+            _h1_append(_M3_TAB_LIVE, _M3_HEAD_LIVE, rows)
+            _m3_log(f"실주문 {len(rows)}건 기록")
+        except Exception as e:
+            _m3_log(f"실주문 기록 실패: {str(e)[:60]}")
+    _M3_STATE["last_sheet"] = today
+
+
+def _m3_mail_lines():
+    """일일 메일에 들어갈 M30 구역. 터져도 메일 전체를 막지 않는다."""
+    try:
+        cfg = _m3_cfg()
+        L = [f"■ M30-DON (30분봉 돈치안) — 주문 {'켜짐' if cfg['orders'] else '꺼짐'} · "
+             f"거래당 ${cfg['risk']:,.0f} · 돈치안 {cfg['don']} · 손절 {cfg['slm']:g}ATR · "
+             f"보유 {cfg['maxbars']}봉({cfg['maxbars'] / 2:g}시간)"]
+        rows = _h1_rows(_M3_TAB_LIVE, _M3_HEAD_LIVE) or []
+        mine = [r for r in rows if str(r.get("키", "")).startswith(_M3_KEYP)]
+        if mine:
+            tot = sum(float(r.get("합계$") or 0) for r in mine)
+            win = sum(1 for r in mine if float(r.get("합계$") or 0) > 0)
+            L.append(f"  누적 {tot:+,.0f}$ · {len(mine)}건 · 승률 {100 * win / len(mine):.0f}%")
+        else:
+            L.append("  아직 닫힌 거래 없음")
+        today = f"{_h1_dt.now(_H1_NY):%Y-%m-%d}"
+        sg = [r for r in (_M3_STATE.get("sig") or []) if str(r["시각"]).startswith(today)]
+        L.append(f"  오늘 돌파 신호 {len(sg)}건")
+        for r in sg[-8:]:
+            L.append(f"    {r['시각'][5:]} {r['통화']} {r['방향']} {r['결과']}"
+                     + (f" — {r['사유']}" if r["사유"] != "통과" else ""))
+        if _M3_STATE.get("log"):
+            L.append(f"  최근 로그: {_M3_STATE['log'][-1]}")
+        L.append("")
+        return L
+    except Exception as e:
+        return [f"■ M30-DON: 요약 실패 ({str(e)[:60]}) — H24 에는 영향 없음", ""]
 
 
 # ═══════════════ Kalshi 금 15분 예측시장 수집기 (2026-11-25) ═══════════════
@@ -16292,6 +16706,14 @@ async def _h1_loop():
             await _h1_asyncio.to_thread(_kx_tick, _h1_dt.now(_H1_NY))
         except Exception as e:
             print(f"⚠️ [KX] 수집 예외: {e}")
+        try:                                             # [2026-11-29] M30-DON — 완전 분리 경로
+            await _h1_asyncio.to_thread(_m3_tick, _h1_dt.now(_H1_NY))
+        except Exception as e:
+            print(f"⚠️ [M30] tick 예외: {e}")          # 여기서 터져도 H24 는 이미 끝났다
+        try:
+            await _h1_asyncio.to_thread(_m3_sync_live, _m3_cfg())
+        except Exception as e:
+            print(f"⚠️ [M30] 실주문 동기화 예외: {e}")
         await _h1_asyncio.sleep(30)
 
 
@@ -16320,6 +16742,22 @@ def h24_status_endpoint(run: int = 0):
                              for k, v in (_h1_carry_dirs(cfg) or {}).items()} or "아직 조회 전",
                    "금리방향출처": _H1_FINCACHE.get("src", ""),
                    "원천봉쇄": (_h1_deadlock(cfg) or "없음 — 네 쌍 다 거래 가능"),
+                   "M30": (lambda c: {                            # [2026-11-29]
+                       "계산": "on" if c["live"] else "off",
+                       "주문": "on" if c["orders"] else "off (M30_ORDERS=on 으로 켠다)",
+                       "거래당위험$": c["risk"], "돈치안": c["don"],
+                       "손절ATR": c["slm"], "보유봉": f"{c['maxbars']}봉 ({c['maxbars'] / 2:g}시간)",
+                       "필터": ("일봉200EMA " + ("켬" if c["use_ema"] else "끔")
+                              + " · 금리방향 " + ("켬" if c["use_carry"] else "끔")
+                              + " · " + (f"거래량>EMA20×{c['volk']:g}" if c["use_vol"] else "거래량 끔")),
+                       "마지막봉": (f"{_M3_STATE['last_bar']:%m-%d %H:%M}"
+                                if _M3_STATE.get("last_bar") else "아직"),
+                       "봉캐시": {k: f"{len(v)}봉, 마지막 {v.index[-1]:%m-%d %H:%M}"
+                               for k, v in _M3_CACHE.items() if v is not None and len(v)} or "아직 없음",
+                       "오늘신호": len([r for r in (_M3_STATE.get("sig") or [])
+                                    if str(r["시각"]).startswith(f"{_h1_dt.now(_H1_NY):%Y-%m-%d}")]),
+                       "최근기록": (_M3_STATE.get("log") or [])[-6:],
+                   })(_m3_cfg()),
                    "진입금지시간ET": {k: _h1_hours_text(v) for k, v in cfg["blocks"].items()},
                    "진입금지시간개수": {k: len(v) for k, v in cfg["blocks"].items()},
                    "다음FOMC": [f for f in cfg["fomc"] if f >= f"{_h1_dt.now(_H1_NY):%Y-%m-%d}"][:3],
