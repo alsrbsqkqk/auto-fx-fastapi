@@ -15942,23 +15942,31 @@ def _h1_email_check(now, cfg):
 #  H24 와 **완전히 분리된 경로**다. 상태·잠금·예외처리·시트 탭이 전부 따로다.
 #  이 블록 안에서 무슨 일이 나도 H24 주문에는 영향이 없다 (모든 호출이 try 로 감싸져 있다).
 #
-#  전략 (2026-11-29 확정)
+#  전략 (2026-11-29 확정 · 추세확립 거리 필터 추가)
 #   진입   : 30분봉 종가가 돈치안 48봉 상단 돌파 → 매수 / 하단 돌파 → 매도
 #   필터   : ① 일봉 200EMA 방향과 일치  ② 금리 받는 방향만  ③ 거래량 > EMA20
+#            ④ **추세확립 거리 ≥ 4** — |일봉종가 − 일봉200EMA| ÷ 14일 평균 일변동
+#               M30 은 추세추종이라 횡보 구간 돌파는 전부 속임수가 된다
 #            ※ 12시·금요일·쌍별 금지시간은 쓰지 않는다 (M30 에서는 성적을 깎았다)
 #   손절   : 2.0 × ATR14(30분봉) · 익절 없음
-#   보유   : 28봉(14시간) 시간청산
+#   보유   : 84봉(42시간) 시간청산
 #   재진입 : 가격이 돈치안 중앙선을 지나야 같은 방향 재진입
-#   위험   : 건당 $150 (H24 는 $200 그대로)
+#   위험   : 건당 $100 (H24 는 $200 그대로)
+#   통화쌍 : USD_JPY · EUR_JPY · AUD_JPY  (**EUR_USD 제외** — 설계·검증 양쪽에서 마이너스)
 #
-#  검증 (M30 4쌍, 설계 2019-2023 / 검증 2024-2026)
-#   · 손절폭·돈치안·보유상한 격자 27칸이 전부 플러스, 거의 전부 4/4쌍 = 넓은 고원
-#   · 비용 0 으로 둔 gross 가 2SE 를 넘는다 (설계 +0.271 / 2SE 0.144)
-#   · 무작위 진입 대비 99.3%
-#   ⚠️ 단 **28봉·$150 조합은 84봉·$100 보다 약하다**:
-#      28봉 검증셋 부트스트랩 75.3% (84봉은 95.6%) · 합산 셔플낙폭 50%NAV (84봉 43%)
-#      · 28봉에서는 EUR_USD 가 평균R -0.013 으로 마이너스다
-#      → 바꾸고 싶으면 재배포 없이 M30_MAXBARS=84 · M30_RISK_USD=100 으로 고치면 된다
+#  검증 (3쌍 · 84봉 · 설계 2019-2023 / 검증 2024-2026)
+#   · 거리 문턱 0~8 **전부** 설계·검증 양쪽에서 gross > 2SE = 넓은 고원 (사후선택 아님)
+#   · far>=4: 1,046건 · 평균R +0.197 · gross +0.275 (2SE 0.149 ★)
+#             검증 +0.196 · 검증gross +0.270 (2SE 0.216 ★) · 수익/낙폭 5.80 · 3/3쌍 플러스
+#   · 84봉은 4개 시대 중 3개에서 gross 가 2SE 를 넘는다 (28봉은 1개뿐이라 기각했다)
+#   ⚠️ 남은 약점: 2025-2026 만 떼면 far>=3 이 평균R 을 두 배(+0.076→+0.151)로 올리지만
+#      표본이 작아 2SE 0.255 안에 들어간다. **엔 추세가 없는 구간에서는 못 번다.**
+#      |USD/JPY 연변동| <-> M30 평균R 상관 = +0.709 (먹이가 추세다)
+#
+#  ★ 추세를 뒤집어 들어가면? — 검증했고 **안 된다**
+#   순R = gross − 비용. 방향을 뒤집으면 gross 부호만 바뀌고 비용은 그대로 낸다.
+#   gross 가 전 구간에서 플러스(전체 +0.253 · 횡보만 +0.183 · 2025-26 +0.147)라
+#   뒤집으면 −gross−비용 = 전 구간 마이너스. 전체 뒤집기 −0.330R = −$46,717.
 #
 #  OANDA 제약 (중요)
 #   US 계좌는 NFA FIFO 라 같은 통화쌍에 중복 포지션을 못 연다. H24 와 M30 이
@@ -15976,7 +15984,7 @@ _M3_HEAD_ORD = ["키", "통화", "방향", "주문시각", "수량", "체결가"
 _M3_HEAD_LIVE = ["키", "통화", "방향", "진입시각", "수량", "체결가", "청산시각", "청산가",
                  "실현손익$", "스왑$", "합계$", "기록시각"]
 _M3_HEAD_SIG = ["키", "시각ET", "통화", "방향", "결과", "차단사유", "돈치안상단", "돈치안하단",
-                "중앙선", "종가", "ATR14pip", "거래량비", "일봉추세", "금리방향", "기록시각"]
+                "중앙선", "종가", "ATR14pip", "거래량비", "200EMA거리", "일봉추세", "금리방향", "기록시각"]
 _M3_LOCK = _h1_threading.Lock()
 _M3_STATE = {"last_bar": None, "ord": None, "rec_live": None, "armed": {}, "log": [],
              "sig": [], "last_sheet": None}
@@ -15998,10 +16006,18 @@ def _m3_cfg():
     return {
         "live": on("M30_LIVE", "on"),           # 계산 자체
         "orders": on("M30_ORDERS", "off"),      # ★ 기본 off — 켜야 주문이 나간다
-        "risk": float(g("M30_RISK_USD", "150")),
+        "risk": float(g("M30_RISK_USD", "100")),
         "don": int(float(g("M30_DON", "48"))),
         "slm": float(g("M30_SL_ATR", "2.0")),
-        "maxbars": int(float(g("M30_MAXBARS", "28"))),
+        "maxbars": int(float(g("M30_MAXBARS", "84"))),
+        # [2026-11-29] 추세확립 거리 하한. M30 은 추세추종이라 횡보 구간 진입을 막는다.
+        #   3쌍·84봉 실측: far≥0 평균R +0.177 → ≥3 +0.184 → ≥4 +0.197 → ≥6 +0.204
+        #   문턱 0~8 전부 설계·검증 양쪽에서 gross > 2SE (고원). 한가운데인 4 를 기본값으로.
+        "farmin": float(g("M30_FAR_MIN", "4")),
+        # 거래 통화쌍. EUR_USD 는 평균R −0.013 으로 빼는 게 양쪽에서 개선됐다
+        "pairs": tuple(x.strip().upper() for x in
+                       str(g("M30_PAIRS", "USD_JPY,EUR_JPY,AUD_JPY")).split(",")
+                       if x.strip().upper() in _H1_PAIRS),
         "volk": float(g("M30_VOL_K", "1.0")),
         "use_vol": on("M30_USE_VOL", "on"),
         "use_ema": on("M30_USE_EMA", "on"),
@@ -16078,15 +16094,21 @@ def _m3_signal(instr, df, dc, cfg, cdir):
     if not sd:
         return None, None                                  # 돌파 자체가 없음 → 기록 안 함
     why = []
-    # ① 일봉 200EMA 방향
-    dup = None
+    # ① 일봉 200EMA 방향 + 추세확립 거리
+    dup = None; farv = None
     if dc is not None and len(dc) >= 220:
         e = dc.ewm(span=_H1_EMA_D, adjust=False).mean()
         dup = bool(dc.iloc[-1] > e.iloc[-1])
         if cfg["use_ema"] and dup != (sd == 1):
             why.append("일봉 200EMA 반대")
+        amp = dc.diff().abs().rolling(14).mean()
+        if cfg["farmin"] > 0 and float(amp.iloc[-1] or 0) > 0:
+            farv = abs(float(dc.iloc[-1]) - float(e.iloc[-1])) / float(amp.iloc[-1])
+            if farv < cfg["farmin"]:
+                why.append(f"횡보 구간 (거리 {farv:.1f} < {cfg['farmin']:g})")
     elif cfg["use_ema"]:
         why.append("일봉 미확보")
+    info["거리"] = round(farv, 2) if farv is not None else ""
     # ② 금리 받는 방향
     if cfg["use_carry"] and cdir and sd != cdir:
         why.append("금리 내는 방향")
@@ -16210,7 +16232,7 @@ def _m3_sig_rows(cfg, rows):
     return [[r["키"], r["시각"], r["통화"], r["방향"], r["결과"], r["사유"],
              round(r["i"]["상단"], 5), round(r["i"]["하단"], 5), round(r["i"]["중앙"], 5),
              round(r["i"]["종가"], 5), round(r["i"]["atr"] / _H1_PAIRS[r["통화"]][0], 1),
-             r["i"]["거래량비"], r["i"]["일봉추세"], r["i"]["금리방향"],
+             r["i"]["거래량비"], r["i"].get("거리", ""), r["i"]["일봉추세"], r["i"]["금리방향"],
              f"{now:%Y-%m-%d %H:%M}"] for r in rows]
 
 
@@ -16240,7 +16262,7 @@ def _m3_tick(now):
             _m3_log("열린거래 조회 실패 — 이번 봉 건너뜀")
             return
         sig_rows = []
-        for instr in _M3_PAIRS:
+        for instr in (cfg["pairs"] or _M3_PAIRS):
             try:
                 df = _m3_fetch(instr)
                 dc = _h1_fetch_daily(instr)
@@ -16323,7 +16345,8 @@ def _m3_mail_lines():
         cfg = _m3_cfg()
         L = [f"■ M30-DON (30분봉 돈치안) — 주문 {'켜짐' if cfg['orders'] else '꺼짐'} · "
              f"거래당 ${cfg['risk']:,.0f} · 돈치안 {cfg['don']} · 손절 {cfg['slm']:g}ATR · "
-             f"보유 {cfg['maxbars']}봉({cfg['maxbars'] / 2:g}시간)"]
+             f"보유 {cfg['maxbars']}봉({cfg['maxbars'] / 2:g}시간) · 거리≥{cfg['farmin']:g} · "
+             f"{'·'.join(cfg['pairs'])}"]
         rows = _h1_rows(_M3_TAB_LIVE, _M3_HEAD_LIVE) or []
         mine = [r for r in rows if str(r.get("키", "")).startswith(_M3_KEYP)]
         if mine:
@@ -16747,6 +16770,7 @@ def h24_status_endpoint(run: int = 0):
                        "주문": "on" if c["orders"] else "off (M30_ORDERS=on 으로 켠다)",
                        "거래당위험$": c["risk"], "돈치안": c["don"],
                        "손절ATR": c["slm"], "보유봉": f"{c['maxbars']}봉 ({c['maxbars'] / 2:g}시간)",
+                       "추세확립거리하한": c["farmin"], "통화쌍": list(c["pairs"]),
                        "필터": ("일봉200EMA " + ("켬" if c["use_ema"] else "끔")
                               + " · 금리방향 " + ("켬" if c["use_carry"] else "끔")
                               + " · " + (f"거래량>EMA20×{c['volk']:g}" if c["use_vol"] else "거래량 끔")),
