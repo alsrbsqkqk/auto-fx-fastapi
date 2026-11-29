@@ -16025,7 +16025,11 @@ def _m3_cfg():
         "usd_cap": int(float(g("M30_USD_CAP", "2") or 0)),
         "sheet": on("M30_SHEET", "on"),
         "stop_nav": float(g("H24_STOP_NAV", "0") or 0),   # 중단선은 H24 와 공유 (계좌가 하나다)
-        "account": g("OANDA_ACCOUNT_ID") or g("OANDA_ACCOUNT") or "",
+        # [2026-11-29 버그수정] H24 와 **같은 변수**를 읽는다. 처음에 OANDA_ACCOUNT_ID 를
+        #   읽어서 계좌가 빈 값이 됐고, 그 결과 openTrades 조회가 실패해
+        #   "열린거래 조회 실패 — 이번 봉 건너뜀" 으로 **매 봉 통째로 건너뛰었다**.
+        "account": str(globals().get("ACCOUNT_ID") or "")
+                   or g("OANDA_ACCOUNT_ID") or g("OANDA_ACCOUNT") or "",
     }
 
 
@@ -16123,8 +16127,12 @@ def _m3_signal(instr, df, dc, cfg, cdir):
 
 def _m3_open_count(cfg):
     """OANDA 열린 거래. H24 와 **같은 것을 본다** → FIFO 중복이 자동으로 막힌다."""
+    if not cfg["account"]:
+        _m3_log("계좌ID 없음 — ACCOUNT_ID 환경변수를 못 읽었다")
+        return None
     code, j = _h1_api("GET", f"/v3/accounts/{cfg['account']}/openTrades")
     if code != 200:
+        _m3_log(f"openTrades {code} — {str(j)[:90]}")      # [2026-11-29] 사유를 남긴다
         return None
     return [t for t in j.get("trades", []) if float(t.get("currentUnits") or 0) != 0]
 
