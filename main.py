@@ -15745,6 +15745,7 @@ def _h1_email_body(today, cfg):
     if cfg["postf"]:
         L += [f"■ FOMC 발표 직후 {cfg['postf']:g}시간은 진입하지 않음 (발표 전 24시간은 위험 2배 그대로)", ""]
     try:                                                          # [2026-11-29] M30 구역
+        L = (_h1_timeout(lambda: _h1_plain_lines(cfg), 25, [], "쉽게보기") or []) + L
         L += _h1_timeout(_h1_fit_lines, 20, [], "증거금요약") or []     # [2026-11-30]
         L += _h1_timeout(_m3_mail_lines, 25, ["■ M30-DON: 시간초과", ""], "M30메일") or []
     except Exception as _e:
@@ -15996,7 +15997,7 @@ def _h1_email_html(today, cfg, body, s):
         f'누적 {tot:+,.0f}$</div>'
         f'<div style="font:13px system-ui,sans-serif;color:{_H1_C["sub"]};margin:2px 0 0;">'
         f'{s.get("거래", 0)}건 · 거래당 위험 ${cfg["risk"]:,.0f}</div>'
-        f'{_h1_sig_html(cfg)}{_h1_ema_html(cfg)}{_m3_mail_safe()}'
+        f'{_h1_plain_safe(cfg)}{_h1_sig_html(cfg)}{_h1_ema_html(cfg)}{_m3_mail_safe()}'
         f'<h3 style="font:600 15px/1.4 system-ui,sans-serif;color:{_H1_C["ink"]};margin:24px 0 6px;">'
         f'전체 보고서</h3>'
         f'<pre style="font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;color:{_H1_C["ink"]};'
@@ -16727,6 +16728,159 @@ def _m3_mail_lines():
         return [f"■ M30-DON: 요약 실패 ({str(e)[:60]}) — H24 에는 영향 없음", ""]
 
 
+def _h1_regime():
+    """[2026-11-30] 지금이 어떤 장인가 — 추세효율·200EMA거리·ATR 로 세 단계.
+
+    왜: 36개월 실측에서 좋은 달과 나쁜 달의 차이는 '얼마나 움직였나' 가 아니라
+        '한 방향으로 갔나' 였다 (추세효율 좋은 달 0.35 / 나쁜 달 0.22).
+        ※ 이걸로 전략을 끄지는 않는다 — 켜고 끄는 규칙은 전부 손해였다.
+          기대치를 맞추는 용도다."""
+    try:
+        eff, far, atr = [], [], []
+        for p in _H1_PAIRS:
+            df = _H1_CACHE.get(p)
+            if df is None or len(df) < 260:
+                continue
+            c = df["c"].values.astype(float)
+            h = df["h"].values.astype(float); l = df["l"].values.astype(float)
+            pc = _h1_np.r_[c[0], c[:-1]]
+            A_ = _h1_wilder(_h1_np.maximum(h - l, _h1_np.maximum(abs(h - pc),
+                                                                abs(l - pc))), 14)
+            pip = _H1_PAIRS[p][0]
+            atr.append(float(A_[-1]) / pip)
+            seg = c[-240:]                                  # 최근 10일(1시간봉 240개)
+            tot = _h1_np.abs(_h1_np.diff(seg)).sum()
+            eff.append(abs(seg[-1] - seg[0]) / tot if tot else 0.0)
+            t = (_H1_STATE.get("trend") or {}).get(p) or {}
+            if t.get("dist") is not None:
+                far.append(float(t["dist"]))
+        if not eff:
+            return None
+        E = float(_h1_np.mean(eff))
+        if E >= 0.30:
+            lab, col, why = "추세장", "up", "가격이 한 방향으로 가고 있다 — 우리 전략이 돈 버는 장이다"
+        elif E >= 0.15:
+            lab, col, why = "전환 구간", "sub", "방향이 반쯤 잡혔다 — 거래는 나오지만 성적은 들쭉날쭉하다"
+        else:
+            lab, col, why = "횡보장", "dn", "왔다갔다만 한다 — 거래가 적고 성적도 밋밋한 게 정상이다"
+        return {"eff": E, "far": float(_h1_np.mean(far)) if far else None,
+                "atr": float(_h1_np.mean(atr)), "lab": lab, "col": col, "why": why}
+    except Exception:
+        return None
+
+
+def _h1_open_plain(cfg):
+    """지금 열려 있는 거래 — '여기까지 오르면 얼마, 여기 닿으면 손절' 을 가격으로."""
+    out = []
+    try:
+        if not cfg.get("account"):
+            return out
+        code, j = _h1_api("GET", f"/v3/accounts/{cfg['account']}/openTrades")
+        if code != 200:
+            return out
+        h24 = {str(o.get("거래ID")): "H24" for o in (_H1_STATE.get("ord") or {}).values()
+               if o.get("거래ID")}
+        m30 = {str(o.get("거래ID")): "M30" for o in (_M3_STATE.get("ord") or {}).values()
+               if o.get("거래ID")}
+        who = {**h24, **m30}
+        for t in j.get("trades", []):
+            ins = t.get("instrument")
+            if ins not in _H1_PAIRS:
+                continue
+            u = float(t.get("currentUnits") or 0)
+            if not u:
+                continue
+            sd = 1 if u > 0 else -1
+            e = float(t.get("price") or 0)
+            sl = (t.get("stopLossOrder") or {}).get("price")
+            sl = float(sl) if sl else None
+            pip, prec, _c = _H1_PAIRS[ins]
+            df = _H1_CACHE.get(ins)
+            px = float(df["c"].iloc[-1]) if df is not None and len(df) else e
+            # [2026-11-30] 1핍당 달러는 **수량에서 직접** 계산한다.
+            #   평가손익에서 역산하면 몇 핍 안 움직였을 때 스프레드·반올림 때문에
+            #   터무니없는 값이 나온다 (미리보기에서 $760 손절로 찍혔다 — 실제는 $100).
+            upl = float(t.get("unrealizedPL") or 0)
+            if ins.endswith("_USD"):
+                perpip = abs(u) * pip                      # 호가가 달러
+            else:                                          # 호가가 엔 → USD/JPY 로 환산
+                uj = _H1_CACHE.get("USD_JPY")
+                ujp = float(uj["c"].iloc[-1]) if uj is not None and len(uj) else 0.0
+                perpip = abs(u) * pip / ujp if ujp > 0 else 0.0
+            risk_pip = abs(e - sl) / pip if sl else None
+            opened = _h1_pd.Timestamp(t["openTime"]).tz_convert(_H1_NY)
+            w = who.get(str(t.get("id")), "?")
+            hold = (_M3_MAXB() if w == "M30" else _H1_MAXBARS)
+            out.append({"전략": w, "통화": ins, "방향": "매수" if sd == 1 else "매도",
+                        "sd": sd, "수량": abs(u), "진입가": e, "현재가": px, "손절가": sl,
+                        "prec": prec, "pip": pip, "perpip": abs(perpip),
+                        "평가$": upl, "손절폭pip": risk_pip,
+                        "진입시각": opened, "청산예정": opened + _h1_pd.Timedelta(hours=hold)})
+    except Exception as e:
+        _h1_log(f"쉽게보기 보유거래 실패: {str(e)[:60]}")
+    return out
+
+
+def _M3_MAXB():
+    try:
+        return int(_m3_cfg()["maxbars"]) / 2
+    except Exception:
+        return 42
+
+
+def _h1_plain_lines(cfg):
+    """[2026-11-30] 메일 맨 위 '쉽게 보기' (텍스트판)."""
+    try:
+        L = ["■ 쉽게 보기 — 지금 어떤 상황인가", ""]
+        r = _h1_regime()
+        if r:
+            L += [f"  [지금 장세] {r['lab']}   (추세효율 {r['eff']:.2f})",
+                  f"    {r['why']}",
+                  f"    ※ 좋은 달 평균 0.35 / 나쁜 달 0.22 — 많이 움직이냐가 아니라 "
+                  f"한 방향으로 가냐가 중요하다", ""]
+        op = _h1_open_plain(cfg)
+        if op:
+            L.append(f"  [들고 있는 거래] {len(op)}건")
+            for o in op:
+                p_ = o["prec"]
+                L += ["",
+                      f"    {o['통화']} {o['방향']}  ({o['전략']} · {o['수량']:,.0f}단위)",
+                      f"      산 가격   {o['진입가']:.{p_}f}",
+                      f"      지금 가격 {o['현재가']:.{p_}f}   "
+                      f"({(o['현재가'] - o['진입가']) / o['pip'] * o['sd']:+.0f}pip · "
+                      f"{o['평가$']:+,.0f}$)"]
+                if o["손절폭pip"]:
+                    for k in (3, 2, 1):
+                        tgt = o["진입가"] + o["sd"] * k * o["손절폭pip"] * o["pip"]
+                        L.append(f"      {'↑' if o['sd'] == 1 else '↓'} {tgt:.{p_}f} 까지 가면"
+                                 f"   {k * o['손절폭pip'] * o['perpip']:>+8,.0f}$")
+                    L.append(f"      {'↓' if o['sd'] == 1 else '↑'} {o['손절가']:.{p_}f} 닿으면"
+                             f"   {-o['손절폭pip'] * o['perpip']:>+8,.0f}$  ← 자동 손절, 여기서 끝")
+                L.append(f"      ⏰ {o['청산예정']:%m-%d %H:%M} 까지 안 끝나면 "
+                         f"그때 가격으로 자동 청산")
+            L.append("")
+        else:
+            L += ["  [들고 있는 거래] 없음",
+                  "    신호가 조건을 다 통과해야 들어간다. 안 들어가는 날이 대부분이다.", ""]
+        fom = [f for f in (cfg.get("fomc") or []) if f >= f"{_h1_dt.now(_H1_NY):%Y-%m-%d}"][:1]
+        boj = [f for f in (cfg.get("boj") or []) if f >= f"{_h1_dt.now(_H1_NY):%Y-%m-%d}"][:1]
+        L += ["  [무슨 일이 있어야 버나]",
+              "    가격이 한 방향으로 쭉 가면 번다. 왔다갔다하면 조금씩 잃는다.",
+              "    방향을 만드는 건 거의 항상 중앙은행이다 — 금리차가 벌어지거나 좁혀질 때.",
+              "    다음 분기점: " + (f"FOMC {fom[0]}" if fom else "")
+              + (f" · 일본은행 {boj[0]}" if boj else ""),
+              "",
+              "  [알아둘 것]",
+              "    · 10번 중 6~7번은 손절이다. 그게 정상이다.",
+              "    · 크게 버는 몇 건이 전체를 만든다 (36개월 상위 20건이 이익의 100%)",
+              "    · 한 번 지는 건 계좌의 0.5~1% 다. 설계된 크기다.",
+              "    · 거래가 한 달 내내 없는 달도 있다 (36개월 중 4달)",
+              ""]
+        return L
+    except Exception as e:
+        return [f"■ 쉽게 보기: 생성 실패 ({str(e)[:50]})", ""]
+
+
 def _h1_fit_lines():
     """[2026-11-30] 증거금 때문에 크기를 줄인 거래 + 계좌가 얼마나 빡빡한지."""
     try:
@@ -16965,6 +17119,126 @@ def _m3_yen_html():
         f'봇이 알아서 안 들어간다 — 기다리는 일을 거리 필터가 한다.</div>')
 
 
+def _h1_plain_html(cfg):
+    """[2026-11-30] 메일 맨 위 '쉽게 보기'. 숫자를 읽지 않아도 상황이 보이게."""
+    try:
+        C = _H1_C
+        o = [f'<div style="border:2px solid {C["line"]};border-radius:10px;'
+             f'padding:16px 18px;margin:16px 0 4px;">'
+             f'<div style="font:700 17px/1.3 system-ui,sans-serif;color:{C["ink"]};'
+             f'margin:0 0 12px;">쉽게 보기 — 지금 어떤 상황인가</div>']
+        # ① 장세
+        r = _h1_regime()
+        if r:
+            col = C.get(r["col"], C["sub"])
+            bg = (C["upl"] if r["col"] == "up" else
+                  (C["dnl"] if r["col"] == "dn" else C["line"]))
+            o.append(
+                f'<div style="margin:0 0 14px;">'
+                f'<span style="font:600 13px system-ui,sans-serif;color:{C["sub"]};">'
+                f'지금 장세</span>&nbsp;&nbsp;'
+                f'<span style="display:inline-block;background:{bg};color:{col};'
+                f'font:700 15px system-ui,sans-serif;padding:3px 12px;border-radius:12px;">'
+                f'{_h1_esc(r["lab"])}</span>'
+                f'<div style="font:14px/1.6 system-ui,sans-serif;color:{C["ink"]};'
+                f'margin:7px 0 0;">{_h1_esc(r["why"])}</div>'
+                f'<div style="font:12px/1.5 system-ui,sans-serif;color:{C["sub"]};'
+                f'margin:4px 0 0;">추세효율 <b>{r["eff"]:.2f}</b> '
+                f'(좋은 달 평균 0.35 / 나쁜 달 0.22) · 4쌍 평균 ATR {r["atr"]:.1f}pip'
+                + (f' · 200EMA 거리 {r["far"]:.1f}' if r["far"] is not None else '')
+                + '</div></div>')
+        # ② 들고 있는 거래
+        op = _h1_open_plain(cfg)
+        o.append(f'<div style="font:600 13px system-ui,sans-serif;color:{C["sub"]};'
+                 f'margin:0 0 6px;">들고 있는 거래 {len(op)}건</div>')
+        if op:
+            for x in op:
+                p_ = x["prec"]
+                dcol = C["up"] if x["sd"] == 1 else C["dn"]
+                pcol = C["up"] if x["평가$"] >= 0 else C["dn"]
+                rows = ""
+                if x["손절폭pip"]:
+                    for k in (3, 2, 1):
+                        tgt = x["진입가"] + x["sd"] * k * x["손절폭pip"] * x["pip"]
+                        gain = k * x["손절폭pip"] * x["perpip"]
+                        rows += (f'<tr><td style="padding:4px 12px 4px 0;white-space:nowrap;">'
+                                 f'{"▲" if x["sd"] == 1 else "▼"} '
+                                 f'<b>{tgt:.{p_}f}</b> 까지 가면</td>'
+                                 f'<td style="padding:4px 0;color:{C["up"]};font-weight:700;">'
+                                 f'{gain:+,.0f}$</td></tr>')
+                    rows += (f'<tr><td style="padding:4px 12px 4px 0;white-space:nowrap;">'
+                             f'{"▼" if x["sd"] == 1 else "▲"} '
+                             f'<b>{x["손절가"]:.{p_}f}</b> 닿으면</td>'
+                             f'<td style="padding:4px 0;color:{C["dn"]};font-weight:700;">'
+                             f'{-x["손절폭pip"] * x["perpip"]:+,.0f}$'
+                             f'<span style="font-weight:400;color:{C["sub"]};font-size:12px;">'
+                             f'&nbsp; ← 자동 손절, 여기서 끝난다</span></td></tr>')
+                o.append(
+                    f'<div style="background:{C["blk"]};border-left:3px solid {dcol};'
+                    f'border-radius:0 6px 6px 0;padding:11px 13px;margin:0 0 9px;">'
+                    f'<div style="font:600 15px system-ui,sans-serif;color:{C["ink"]};">'
+                    f'{_h1_esc(x["통화"])} '
+                    f'<span style="color:{dcol};">{_h1_esc(x["방향"])}</span> '
+                    f'<span style="font:400 12px system-ui,sans-serif;color:{C["sub"]};">'
+                    f'{_h1_esc(x["전략"])} · {x["수량"]:,.0f}단위</span></div>'
+                    f'<div style="font:13px/1.7 system-ui,sans-serif;color:{C["ink"]};'
+                    f'margin:6px 0 8px;">'
+                    f'산 가격 <b>{x["진입가"]:.{p_}f}</b> &nbsp;·&nbsp; '
+                    f'지금 <b>{x["현재가"]:.{p_}f}</b> '
+                    f'<span style="color:{pcol};font-weight:700;">'
+                    f'({(x["현재가"] - x["진입가"]) / x["pip"] * x["sd"]:+.0f}pip · '
+                    f'{x["평가$"]:+,.0f}$)</span></div>'
+                    f'<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;'
+                    f'font:13px/1.5 system-ui,sans-serif;color:{C["ink"]};">{rows}</table>'
+                    f'<div style="font:12px system-ui,sans-serif;color:{C["sub"]};'
+                    f'margin:8px 0 0;">⏰ {x["청산예정"]:%m-%d %H:%M} 까지 안 끝나면 '
+                    f'그때 가격으로 자동 청산된다</div></div>')
+        else:
+            o.append(f'<div style="font:14px/1.6 system-ui,sans-serif;color:{C["ink"]};'
+                     f'background:{C["blk"]};border-radius:6px;padding:11px 13px;'
+                     f'margin:0 0 12px;">없음 — 조건을 다 통과한 신호가 없었다.<br>'
+                     f'<span style="font-size:12px;color:{C["sub"]};">'
+                     f'안 들어가는 날이 대부분이다. 돈을 잃고 있는 게 아니라 기다리는 중이다.'
+                     f'</span></div>')
+        # ③ 무슨 일이 있어야 버나
+        _td = f"{_h1_dt.now(_H1_NY):%Y-%m-%d}"
+        fom = [f for f in (cfg.get("fomc") or []) if f >= _td][:1]
+        boj = [f for f in (cfg.get("boj") or []) if f >= _td][:1]
+        o.append(
+            f'<div style="font:600 13px system-ui,sans-serif;color:{C["sub"]};'
+            f'margin:14px 0 6px;">무슨 일이 있어야 버나</div>'
+            f'<div style="font:14px/1.7 system-ui,sans-serif;color:{C["ink"]};'
+            f'background:{C["blk"]};border-radius:6px;padding:11px 13px;">'
+            f'가격이 <b>한 방향으로 쭉 가면</b> 번다. 왔다갔다하면 조금씩 잃는다.<br>'
+            f'방향을 만드는 건 거의 항상 <b>중앙은행</b>이다 — 금리차가 벌어지거나 좁혀질 때.'
+            + (f'<br><span style="font-size:12px;color:{C["sub"]};">다음 분기점: '
+               + (f'FOMC <b>{_h1_esc(fom[0])}</b>' if fom else '')
+               + (f' · 일본은행 <b>{_h1_esc(boj[0])}</b>' if boj else '') + '</span>'
+               if (fom or boj) else '')
+            + '</div>')
+        # ④ 알아둘 것
+        o.append(
+            f'<div style="font:600 13px system-ui,sans-serif;color:{C["sub"]};'
+            f'margin:14px 0 6px;">알아둘 것</div>'
+            f'<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;'
+            f'font:13px/1.6 system-ui,sans-serif;color:{C["ink"]};">'
+            f'<tr><td style="padding:3px 10px 3px 0;vertical-align:top;">·</td>'
+            f'<td style="padding:3px 0;"><b>10번 중 6~7번은 손절</b>이다. 그게 정상이다.</td></tr>'
+            f'<tr><td style="padding:3px 10px 3px 0;vertical-align:top;">·</td>'
+            f'<td style="padding:3px 0;">크게 버는 <b>몇 건이 전체를 만든다</b> — '
+            f'36개월 상위 20건이 이익의 100%.</td></tr>'
+            f'<tr><td style="padding:3px 10px 3px 0;vertical-align:top;">·</td>'
+            f'<td style="padding:3px 0;">한 번 지는 건 <b>계좌의 0.5~1%</b>. 설계된 크기다.</td></tr>'
+            f'<tr><td style="padding:3px 10px 3px 0;vertical-align:top;">·</td>'
+            f'<td style="padding:3px 0;">거래가 <b>한 달 내내 없는 달</b>도 있다 '
+            f'(36개월 중 4달).</td></tr></table>')
+        o.append('</div>')
+        return "".join(o)
+    except Exception as e:
+        return (f'<div style="font:12px system-ui,sans-serif;color:{_H1_C["sub"]};">'
+                f'쉽게 보기 생성 실패 ({_h1_esc(str(e)[:60])})</div>')
+
+
 def _h1_fit_html():
     """증거금 구역 — 한 건당 얼마가 필요하고 지금 여유가 얼마인지 막대로."""
     try:
@@ -17182,6 +17456,14 @@ def _m3_html():
         return (f'<div style="font:12px system-ui,sans-serif;color:{_H1_C["sub"]};'
                 f'margin:20px 0 0;">M30 구역 생성 실패 ({_h1_esc(str(e)[:70])}) — '
                 f'아래 전체 보고서에는 그대로 들어 있다</div>')
+
+
+def _h1_plain_safe(cfg):
+    """어떤 예외도 메일을 막지 못하게."""
+    try:
+        return _h1_plain_html(cfg) or ""
+    except Exception:
+        return ""
 
 
 def _m3_mail_safe():
