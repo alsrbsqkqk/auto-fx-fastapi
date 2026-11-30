@@ -16244,6 +16244,134 @@ def _m3_sig_rows(cfg, rows):
              f"{now:%Y-%m-%d %H:%M}"] for r in rows]
 
 
+def _m3_scan_hist(instr, df, dc, cfg, cdir, start):
+    """[2026-11-30] 지난 캔들을 되짚어 **돌파가 났던 봉을 전부** 찾아 기록용 행으로 만든다.
+
+    왜 필요한가: 틱은 '방금 닫힌 봉' 하나만 본다. 그래서 배포 직후에는 M30_신호 탭이
+    비어 있고, 돌파가 처음 날 때까지 탭이 생기지도 않는다. H24_신호 는 매시간 과거를
+    다시 훑어 전면 갱신하는데 M30 만 그게 없었다 — 같은 방식으로 맞춘다.
+
+    규칙은 _m3_signal 과 똑같다 (중앙선 재무장 포함). 주문은 내지 않는다 — 읽기 전용이다."""
+    o = df["o"].values.astype(float); h = df["h"].values.astype(float)
+    l = df["l"].values.astype(float); c = df["c"].values.astype(float)
+    v = df["v"].values.astype(float)
+    idx, n = df.index, len(c)
+    don = cfg["don"]
+    need = max(don + 60, 260)
+    if n < need + 1:
+        return []
+    pc = _h1_np.r_[c[0], c[:-1]]
+    A = _h1_wilder(_h1_np.maximum(h - l, _h1_np.maximum(abs(h - pc), abs(l - pc))), 14)
+    up = _h1_pd.Series(h).rolling(don).max().shift(1).values
+    dn = _h1_pd.Series(l).rolling(don).min().shift(1).values
+    vm = _h1_pd.Series(v).ewm(span=20, adjust=False).mean().values
+    # 일봉 200EMA 방향·거리 — 그 봉 **이전에 완성된** 일봉만 쓴다 (실시간과 같은 조건)
+    dup_a = far_a = None
+    if dc is not None and len(dc) >= 220:
+        e = dc.ewm(span=_H1_EMA_D, adjust=False).mean()
+        amp = dc.diff().abs().rolling(14).mean()
+        far_d = (dc - e).abs() / amp.replace(0, _h1_np.nan)
+        pos = dc.index.searchsorted(_h1_fx_date(idx), side="left") - 1
+        ok = pos >= 0
+        pp = _h1_np.clip(pos, 0, None)
+        dup_a = _h1_np.where(ok, (dc > e).values[pp], False)
+        far_a = _h1_np.where(ok, far_d.values[pp], _h1_np.nan)
+    armL = armS = True
+    out = []
+    for i in range(need, n):
+        if not _h1_np.isfinite(A[i]) or A[i] <= 0:
+            continue
+        if _h1_np.isnan(up[i]) or _h1_np.isnan(dn[i]):
+            continue
+        mid = (up[i] + dn[i]) / 2
+        if c[i] <= mid: armL = True
+        if c[i] >= mid: armS = True
+        sd = 0
+        if c[i] > up[i] and armL: sd = 1
+        elif c[i] < dn[i] and armS: sd = -1
+        if not sd or idx[i] < start:
+            continue
+        why = []
+        farv = None
+        if dup_a is None:
+            if cfg["use_ema"]:
+                why.append("일봉 미확보")
+            dupv = None
+        else:
+            dupv = bool(dup_a[i])
+            if cfg["use_ema"] and dupv != (sd == 1):
+                why.append("일봉 200EMA 반대")
+            fv = far_a[i]
+            if cfg["farmin"] > 0 and _h1_np.isfinite(fv):
+                farv = float(fv)
+                if farv < cfg["farmin"]:
+                    why.append(f"횡보 구간 (거리 {farv:.1f} < {cfg['farmin']:g})")
+        if cfg["use_carry"] and cdir and sd != cdir:
+            why.append("금리 내는 방향")
+        if cfg["use_vol"] and not (v[i] > vm[i] * cfg["volk"]):
+            why.append("거래량 미달")
+        info = {"상단": float(up[i]), "하단": float(dn[i]), "중앙": float(mid),
+                "종가": float(c[i]), "atr": float(A[i]),
+                "거래량비": round(float(v[i] / vm[i]) if vm[i] else 0, 2),
+                "거리": round(farv, 2) if farv is not None else "",
+                "sd": sd,
+                "일봉추세": ("상승" if dupv else ("하락" if dupv is not None else "?")),
+                "금리방향": ("매수" if cdir > 0 else ("매도" if cdir < 0 else "모름")),
+                "why": why}
+        key = f"{_M3_KEYP}{instr}-{idx[i]:%Y%m%d%H%M}"
+        # 실제로 주문이 나간 봉이면 그 결과를 그대로 쓴다 (주문탭과 어긋나지 않게)
+        od = (_M3_STATE.get("ord") or {}).get(key)
+        if od:
+            res = f"✅ {od.get('결과')}" if str(od.get("결과")) == "체결" else f"⛔ {od.get('결과')}"
+        elif why:
+            res = "⛔ 막힘"
+        else:
+            res = "통과 (주문 전 구간)"
+        out.append({"키": key, "시각": f"{idx[i]:%Y-%m-%d %H:%M}", "통화": instr,
+                    "방향": "매수" if sd == 1 else "매도", "결과": res,
+                    "사유": " + ".join(why) if why else "통과", "i": info})
+    return out
+
+
+def _m3_sig_sheet(cfg):
+    """[2026-11-30] M30_신호 탭 전면 갱신. H24_신호 와 같은 방식이다.
+    읽기 전용 계산이라 여기서 터져도 주문에는 영향이 없다."""
+    if not cfg["sheet"]:
+        return
+    try:
+        days = float(_h1_os.environ.get("M30_SIG_DAYS", "30") or 30)
+        start = _h1_pd.Timestamp(_h1_dt.now(_H1_NY)) - _h1_pd.Timedelta(days=days)
+        try:
+            cdirs = _h1_carry_dirs(_h1_cfg()) if cfg["use_carry"] else {}
+        except Exception:
+            cdirs = {}
+        rows = []
+        for instr in (cfg["pairs"] or _M3_PAIRS):
+            df = _M3_CACHE.get(instr)
+            if df is None or not len(df):
+                continue
+            try:
+                dcl = _h1_fetch_daily(instr)
+            except Exception:
+                dcl = None
+            try:
+                rows += _m3_scan_hist(instr, df, dcl, cfg, cdirs.get(instr, 0), start)
+            except Exception as e:
+                _m3_log(f"{instr} 신호 스캔 실패: {str(e)[:60]}")
+        rows.sort(key=lambda r: r["시각"])
+        _M3_STATE["hist"] = rows[-400:]
+        srows = _m3_sig_rows(cfg, rows)
+        if srows and _h1_rewrite(_M3_TAB_SIG, _M3_HEAD_SIG, srows):
+            _m3_log(f"신호 기록 {len(srows)}행 갱신 (최근 {days:g}일)")
+            try:
+                if _h1_day_borders(_M3_TAB_SIG, _M3_HEAD_SIG, srows, datecol=1):
+                    _m3_log("신호 기록 날짜 구분선 갱신")
+            except Exception:
+                pass
+    except Exception as e:
+        _m3_log(f"신호 기록 실패: {str(e)[:80]}")
+
+
 def _m3_tick(now):
     """30분봉이 바뀔 때만 일한다. 전부 try 로 감싸져 있어 H24 에 영향이 없다."""
     cfg = _m3_cfg()
@@ -16298,11 +16426,16 @@ def _m3_tick(now):
             _m3_log(f"시간청산 예외: {str(e)[:80]}")
         if sig_rows:
             _M3_STATE["sig"] = (_M3_STATE["sig"] + sig_rows)[-200:]
-            if cfg["sheet"]:
+        # [2026-11-30] 돌파가 없어도 전면 갱신한다. 덧붙이기만 하면 배포 직후 탭이
+        #   비어 있고, 첫 돌파가 날 때까지 탭조차 안 생긴다.
+        #   다만 30분마다 ~190행을 다시 쓰면 시트 호출이 과하다 →
+        #   **새 돌파가 있거나 한 시간에 한 번**만 (H24 신호탭과 같은 주기).
+        if cfg["sheet"]:
+            _hr = f"{now:%Y%m%d%H}"
+            if sig_rows or _M3_STATE.get("sig_h") != _hr:
+                _M3_STATE["sig_h"] = _hr
                 try:
-                    _h1_timeout(lambda: _h1_append(_M3_TAB_SIG, _M3_HEAD_SIG,
-                                                   _m3_sig_rows(cfg, sig_rows)),
-                                20, None, "M30 신호기록")
+                    _h1_timeout(lambda: _m3_sig_sheet(cfg), 45, None, "M30 신호기록")
                 except Exception as e:
                     _m3_log(f"신호 기록 실패: {str(e)[:60]}")
         _M3_STATE["last_bar"] = bar
