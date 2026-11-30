@@ -15945,7 +15945,7 @@ def _h1_email_check(now, cfg):
 #  전략 (2026-11-29 확정 · 추세확립 거리 필터 추가)
 #   진입   : 30분봉 종가가 돈치안 48봉 상단 돌파 → 매수 / 하단 돌파 → 매도
 #   필터   : ① 일봉 200EMA 방향과 일치  ② 금리 받는 방향만  ③ 거래량 > EMA20
-#            ④ **추세확립 거리 ≥ 4** — |일봉종가 − 일봉200EMA| ÷ 14일 평균 일변동
+#            ④ **추세확립 거리 ≥ 3** — |일봉종가 − 일봉200EMA| ÷ 14일 평균 일변동
 #               M30 은 추세추종이라 횡보 구간 돌파는 전부 속임수가 된다
 #            ※ 12시·금요일·쌍별 금지시간은 쓰지 않는다 (M30 에서는 성적을 깎았다)
 #   손절   : 2.0 × ATR14(30분봉) · 익절 없음
@@ -15983,8 +15983,13 @@ _M3_TAB_SIG = "M30_신호"
 _M3_HEAD_ORD = ["키", "통화", "방향", "주문시각", "수량", "체결가", "거래ID", "손절pip", "결과"]
 _M3_HEAD_LIVE = ["키", "통화", "방향", "진입시각", "수량", "체결가", "청산시각", "청산가",
                  "실현손익$", "스왑$", "합계$", "기록시각"]
-_M3_HEAD_SIG = ["키", "시각ET", "통화", "방향", "결과", "차단사유", "돈치안상단", "돈치안하단",
-                "중앙선", "종가", "ATR14pip", "거래량비", "200EMA거리", "일봉추세", "금리방향", "기록시각"]
+# [2026-11-30] 손익·청산방식 추가 — H24_신호 와 같은 '그림자 거래' 다.
+#   막힌 신호도 "안 막혔으면 어떻게 됐을까" 를 같은 규칙(2.0ATR 손절 · 84봉 시간청산)으로
+#   끝까지 돌려서 적는다. 그래야 필터가 돈을 아꼈는지 까먹었는지 나중에 셀 수 있다.
+_M3_HEAD_SIG = ["키", "시각ET", "통화", "방향", "결과", "차단사유",
+                "R(규칙)", "손익$(규칙·기본위험)", "청산방식", "보유h", "겹침",
+                "돈치안상단", "돈치안하단", "중앙선", "종가", "ATR14pip",
+                "거래량비", "200EMA거리", "일봉추세", "금리방향", "기록시각"]
 _M3_LOCK = _h1_threading.Lock()
 _M3_STATE = {"last_bar": None, "ord": None, "rec_live": None, "armed": {}, "log": [],
              "sig": [], "last_sheet": None}
@@ -16012,8 +16017,12 @@ def _m3_cfg():
         "maxbars": int(float(g("M30_MAXBARS", "84"))),
         # [2026-11-29] 추세확립 거리 하한. M30 은 추세추종이라 횡보 구간 진입을 막는다.
         #   3쌍·84봉 실측: far≥0 평균R +0.177 → ≥3 +0.184 → ≥4 +0.197 → ≥6 +0.204
-        #   문턱 0~8 전부 설계·검증 양쪽에서 gross > 2SE (고원). 한가운데인 4 를 기본값으로.
-        "farmin": float(g("M30_FAR_MIN", "4")),
+        #   문턱 0~8 전부 설계·검증 양쪽에서 gross > 2SE (고원).
+        # [2026-11-30] 기본값을 4 → **3** 으로. 고원 안이라 성적은 사실상 같은데
+        #   (총손익 +20,612 vs +20,922) 검증셋(2024-26) 평균R 은 ≥3 이 더 좋고
+        #   (+0.209 vs +0.196) 거래가 늘어난다 (연 134 → 146건).
+        #   끄는 것(0)은 피한다 — 2025 같은 횡보장에서 유일하게 마이너스(−$1,375)다.
+        "farmin": float(g("M30_FAR_MIN", "3")),
         # 거래 통화쌍. EUR_USD 는 평균R −0.013 으로 빼는 게 양쪽에서 개선됐다
         "pairs": tuple(x.strip().upper() for x in
                        str(g("M30_PAIRS", "USD_JPY,EUR_JPY,AUD_JPY")).split(",")
@@ -16237,11 +16246,22 @@ def _m3_time_exit(cfg, trades):
 
 def _m3_sig_rows(cfg, rows):
     now = _h1_dt.now(_H1_NY)
-    return [[r["키"], r["시각"], r["통화"], r["방향"], r["결과"], r["사유"],
-             round(r["i"]["상단"], 5), round(r["i"]["하단"], 5), round(r["i"]["중앙"], 5),
-             round(r["i"]["종가"], 5), round(r["i"]["atr"] / _H1_PAIRS[r["통화"]][0], 1),
-             r["i"]["거래량비"], r["i"].get("거리", ""), r["i"]["일봉추세"], r["i"]["금리방향"],
-             f"{now:%Y-%m-%d %H:%M}"] for r in rows]
+    out = []
+    for r in rows:
+        sh = r.get("sh") or {}
+        R = sh.get("R")
+        out.append([
+            r["키"], r["시각"], r["통화"], r["방향"], r["결과"], r["사유"],
+            ("" if R is None else round(float(R), 3)),
+            ("" if R is None else round(float(R) * cfg["risk"], 2)),
+            sh.get("청산", "진행 중"),
+            ("" if sh.get("보유h") is None else sh["보유h"]),
+            r.get("겹침", ""),
+            round(r["i"]["상단"], 5), round(r["i"]["하단"], 5), round(r["i"]["중앙"], 5),
+            round(r["i"]["종가"], 5), round(r["i"]["atr"] / _H1_PAIRS[r["통화"]][0], 1),
+            r["i"]["거래량비"], r["i"].get("거리", ""), r["i"]["일봉추세"], r["i"]["금리방향"],
+            f"{now:%Y-%m-%d %H:%M}"])
+    return out
 
 
 def _m3_scan_hist(instr, df, dc, cfg, cdir, start):
@@ -16276,8 +16296,44 @@ def _m3_scan_hist(instr, df, dc, cfg, cdir, start):
         pp = _h1_np.clip(pos, 0, None)
         dup_a = _h1_np.where(ok, (dc > e).values[pp], False)
         far_a = _h1_np.where(ok, far_d.values[pp], _h1_np.nan)
+    pipv, _prec, cost = _H1_PAIRS[instr]
+    mb = int(cfg["maxbars"])
+    slm = float(cfg["slm"])
+
+    def shadow(i, sd):
+        """안 막혔으면? 다음 봉 시가 진입 · slm×ATR 손절 · maxbars 시간청산.
+        H24_신호 의 그림자 거래와 같은 방식이다 (스프레드도 뺀다)."""
+        if i + 1 > n - 1 or not _h1_np.isfinite(A[i]) or A[i] <= 0:
+            return {}
+        e = o[i + 1]
+        sl = e - sd * slm * A[i]
+        res = None
+        stop_i = i + mb
+        for k in range(i + 1, min(stop_i, n - 1) + 1):
+            if sd == 1:
+                if o[k] <= sl: res = (k, o[k], "손절"); break
+                if l[k] <= sl: res = (k, sl, "손절"); break
+            else:
+                if o[k] >= sl: res = (k, o[k], "손절"); break
+                if h[k] >= sl: res = (k, sl, "손절"); break
+        if res is None:
+            if stop_i > n - 1:
+                return {}                       # 아직 84봉이 안 지났다 → '진행 중'
+            res = (stop_i, c[stop_i], "시간청산")
+        k, ex, how = res
+        risk = slm * A[i] / pipv
+        pips = (ex - e) / pipv * sd - cost
+        return {"R": pips / risk, "청산": how, "보유h": round((k - i) / 2, 1)}
+
     armL = armS = True
     out = []
+    # [2026-11-30] 보유 상태를 같이 모의한다.
+    #   실전에서는 같은 통화쌍에 이미 거래가 열려 있으면 OANDA(NFA FIFO)가 거절한다.
+    #   그걸 안 따라 하면 '필터를 다 통과했는데 실제로는 못 들어간' 신호가
+    #   '통과' 로 적혀서 시트가 사실과 어긋난다.
+    #   주의: 여기서는 **M30 자기 포지션만** 안다. 실전에서는 H24 가 그 쌍을
+    #   들고 있어도 막히므로, 실제 결과는 주문탭(_M3_STATE["ord"])을 우선한다.
+    hold_until = -1
     for i in range(need, n):
         if not _h1_np.isfinite(A[i]) or A[i] <= 0:
             continue
@@ -16319,17 +16375,29 @@ def _m3_scan_hist(instr, df, dc, cfg, cdir, start):
                 "금리방향": ("매수" if cdir > 0 else ("매도" if cdir < 0 else "모름")),
                 "why": why}
         key = f"{_M3_KEYP}{instr}-{idx[i]:%Y%m%d%H%M}"
+        sh = shadow(i, sd)
+        held = i <= hold_until                      # 이 봉에 이미 거래를 들고 있었나
+        if not why and not held:                    # 필터 통과 + 자리 비어 있음 → 진입
+            hold_until = i + (int(round(sh["보유h"] * 2)) if sh.get("보유h") is not None
+                              else int(cfg["maxbars"]))
         # 실제로 주문이 나간 봉이면 그 결과를 그대로 쓴다 (주문탭과 어긋나지 않게)
         od = (_M3_STATE.get("ord") or {}).get(key)
         if od:
             res = f"✅ {od.get('결과')}" if str(od.get("결과")) == "체결" else f"⛔ {od.get('결과')}"
+            whytxt = " + ".join(why) if why else "통과"
         elif why:
             res = "⛔ 막힘"
+            whytxt = " + ".join(why)
+        elif held:
+            res = "⛔ 보유 중 (쌍 중복)"
+            whytxt = "직전 거래 보유 중 — OANDA 가 같은 쌍 중복을 막는다"
         else:
             res = "통과 (주문 전 구간)"
+            whytxt = "통과"
         out.append({"키": key, "시각": f"{idx[i]:%Y-%m-%d %H:%M}", "통화": instr,
                     "방향": "매수" if sd == 1 else "매도", "결과": res,
-                    "사유": " + ".join(why) if why else "통과", "i": info})
+                    "사유": whytxt, "i": info, "sh": sh,
+                    "겹침": "겹침 — 합계에서 빼시라" if held else ""})
     return out
 
 
