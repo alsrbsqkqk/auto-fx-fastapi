@@ -16103,6 +16103,9 @@ def _m3_signal(instr, df, dc, cfg, cdir):
     elif c[i] < dn[i] and a["S"]: sd = -1
     info = {"상단": float(up[i]), "하단": float(dn[i]), "중앙": float(mid),
             "종가": float(c[i]), "atr": float(A[i]),
+            # [2026-11-30] 키·시각의 유일한 기준: **신호 봉이 닫힌 시각**.
+            #   OANDA 캔들의 time 은 봉 '시작' 이라 30분을 더해야 닫힌 시각이 된다.
+            "bar": _h1_pd.Timestamp(df.index[i]) + _h1_pd.Timedelta(minutes=30),
             "거래량비": round(float(v[i] / vm[i]) if vm[i] else 0, 2)}
     if not sd:
         return None, None                                  # 돌파 자체가 없음 → 기록 안 함
@@ -16150,7 +16153,8 @@ def _m3_place(instr, info, cfg, now, trades):
     pip, prec, _c = _H1_PAIRS[instr]
     sd = info["sd"]
     side_ko = "매수" if sd == 1 else "매도"
-    key = f"{_M3_KEYP}{instr}-{now:%Y%m%d%H%M}"
+    bart = info.get("bar") or now                    # [2026-11-30] 키는 봉 시각 기준
+    key = f"{_M3_KEYP}{instr}-{bart:%Y%m%d%H%M}"
     if _M3_STATE["ord"] and key in _M3_STATE["ord"]:
         return None
     if not cfg["orders"]:
@@ -16264,6 +16268,28 @@ def _m3_sig_rows(cfg, rows):
     return out
 
 
+def _m3_find_ord(instr, key, bart):
+    """주문탭에서 이 봉의 주문을 찾는다.
+
+    키를 정확히 맞춰보고, 없으면 **봉이 닫힌 뒤 0~5분 안에** 같은 통화쌍으로 나간
+    주문을 찾는다. 2026-11-30 이전 기록은 키가 '틱이 돈 시각'(봉+1분)으로 적혀 있고,
+    틱이 늦게 돌면 2~3분 뒤가 될 수도 있어서다."""
+    od_all = _M3_STATE.get("ord") or {}
+    od = od_all.get(key)
+    if od:
+        return od
+    for k, r in od_all.items():
+        if r.get("통화") != instr:
+            continue
+        try:
+            t = _h1_pd.Timestamp(str(r.get("주문시각")), tz=_H1_NY)
+        except Exception:
+            continue
+        if 0 <= (t - bart).total_seconds() <= 300:
+            return r
+    return None
+
+
 def _m3_scan_hist(instr, df, dc, cfg, cdir, start):
     """[2026-11-30] 지난 캔들을 되짚어 **돌파가 났던 봉을 전부** 찾아 기록용 행으로 만든다.
 
@@ -16374,14 +16400,15 @@ def _m3_scan_hist(instr, df, dc, cfg, cdir, start):
                 "일봉추세": ("상승" if dupv else ("하락" if dupv is not None else "?")),
                 "금리방향": ("매수" if cdir > 0 else ("매도" if cdir < 0 else "모름")),
                 "why": why}
-        key = f"{_M3_KEYP}{instr}-{idx[i]:%Y%m%d%H%M}"
+        bart = _h1_pd.Timestamp(idx[i]) + _h1_pd.Timedelta(minutes=30)   # 봉이 닫힌 시각
+        key = f"{_M3_KEYP}{instr}-{bart:%Y%m%d%H%M}"
         sh = shadow(i, sd)
         held = i <= hold_until                      # 이 봉에 이미 거래를 들고 있었나
         if not why and not held:                    # 필터 통과 + 자리 비어 있음 → 진입
             hold_until = i + (int(round(sh["보유h"] * 2)) if sh.get("보유h") is not None
                               else int(cfg["maxbars"]))
         # 실제로 주문이 나간 봉이면 그 결과를 그대로 쓴다 (주문탭과 어긋나지 않게)
-        od = (_M3_STATE.get("ord") or {}).get(key)
+        od = _m3_find_ord(instr, key, bart)
         if od:
             res = f"✅ {od.get('결과')}" if str(od.get("결과")) == "체결" else f"⛔ {od.get('결과')}"
             whytxt = " + ".join(why) if why else "통과"
@@ -16394,7 +16421,7 @@ def _m3_scan_hist(instr, df, dc, cfg, cdir, start):
         else:
             res = "통과 (주문 전 구간)"
             whytxt = "통과"
-        out.append({"키": key, "시각": f"{idx[i]:%Y-%m-%d %H:%M}", "통화": instr,
+        out.append({"키": key, "시각": f"{bart:%Y-%m-%d %H:%M}", "통화": instr,
                     "방향": "매수" if sd == 1 else "매도", "결과": res,
                     "사유": whytxt, "i": info, "sh": sh,
                     "겹침": "겹침 — 합계에서 빼시라" if held else ""})
@@ -16484,8 +16511,9 @@ def _m3_tick(now):
                 res = f"✅ {r}" if r == "체결" else f"⛔ {r}"
             else:
                 res = "⛔ 막힘"
-            sig_rows.append({"키": f"{_M3_KEYP}{instr}-{now:%Y%m%d%H%M}",
-                             "시각": f"{now:%Y-%m-%d %H:%M}", "통화": instr,
+            _bt = info.get("bar") or now                 # [2026-11-30] 봉 시각 기준
+            sig_rows.append({"키": f"{_M3_KEYP}{instr}-{_bt:%Y%m%d%H%M}",
+                             "시각": f"{_bt:%Y-%m-%d %H:%M}", "통화": instr,
                              "방향": "매수" if info["sd"] == 1 else "매도",
                              "결과": res, "사유": why or "통과", "i": info})
         try:
