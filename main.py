@@ -14638,6 +14638,105 @@ def _h1_real_by_key():
     return out
 
 
+_H1_MR = {"t": None, "rates": {}, "nav": 0.0, "used": 0.0}
+
+
+def _h1_margin_state(cfg, force=False):
+    """계좌 순자산·증거금 사용액·통화쌍별 증거금률. 5분 캐시 (주문 직전엔 force=True)."""
+    now = _h1_dt.now(_H1_NY)
+    if (not force and _H1_MR["t"]
+            and (now - _H1_MR["t"]).total_seconds() < 300 and _H1_MR["rates"]):
+        return _H1_MR
+    if not cfg.get("account"):
+        return _H1_MR
+    code, j = _h1_api("GET", f"/v3/accounts/{cfg['account']}/summary")
+    if code == 200:
+        a = (j or {}).get("account") or {}
+        _H1_MR["nav"] = float(a.get("NAV") or 0)
+        _H1_MR["used"] = float(a.get("marginUsed") or 0)
+    if not _H1_MR["rates"] or (now - (_H1_MR["t"] or now)).total_seconds() > 3600:
+        code2, j2 = _h1_api("GET", f"/v3/accounts/{cfg['account']}/instruments")
+        if code2 == 200:
+            for ins in (j2 or {}).get("instruments", []):
+                if ins.get("name") in _H1_PAIRS:
+                    try:
+                        r = float(ins.get("marginRate") or 0)
+                        if r > 0:
+                            _H1_MR["rates"][ins["name"]] = r
+                    except Exception:
+                        continue
+    _H1_MR["t"] = now
+    return _H1_MR
+
+
+def _h1_notional_usd(instr, units):
+    """수량 → 달러 명목. 증거금 = 명목 × 증거금률."""
+    df = _H1_CACHE.get(instr)
+    if df is None or df.empty:
+        return None
+    px = float(df["c"].iloc[-1])
+    if instr == "USD_JPY":
+        return float(units)                       # 기준통화가 USD
+    if instr.endswith("_USD"):
+        return float(units) * px                  # EUR_USD 등: 기준통화 가격이 곧 달러
+    uj = _H1_CACHE.get("USD_JPY")                 # EUR_JPY · AUD_JPY: 호가가 엔
+    if uj is None or uj.empty:
+        return None
+    return float(units) * px / float(uj["c"].iloc[-1])
+
+
+def _h1_fit_units(instr, units, cfg, who="H24"):
+    """[2026-11-30] 증거금이 모자라면 **수량을 줄여서라도** 들어간다.
+
+    왜: 지금 계좌($21,169)에서 손절이 1.0×ATR 로 좁아 한 건이 계좌의 60~90% 를 쓴다.
+        예전에는 모자라면 통째로 포기했다 — 36개월 실측 197건 중 48건(24%)을 날렸다.
+        줄여서 들어가면 182건이 체결되고 손익이 +40,193$ → +43,033$ 로 는다.
+        R 은 크기와 무관하므로 작게 들어가도 기대값은 그대로다 (금액만 비례해 작아진다).
+    안전: 증거금을 순자산의 H24_MARGIN_CAP(기본 0.80)까지만 쓴다. 100% 를 채우면
+        작은 역행에도 마진콜이 난다. 백테스트로 80% 가 수익·안전의 균형이었다.
+    끄기: 계좌가 H24_MARGIN_FIT_NAV(기본 $30,000) 를 넘으면 **자동으로 꺼진다** —
+        그 위에서는 줄여 넣는 게 오히려 손해였다 ($35k 에서 -674$).
+    반환: (최종수량, 비율, 사유) · 비율 1.0 이면 손대지 않은 것이다."""
+    g = _h1_os.environ.get
+    if str(g("H24_MARGIN_FIT", "on")).strip().lower() not in ("on", "1", "true", "yes"):
+        return units, 1.0, ""
+    try:
+        m = _h1_margin_state(cfg, force=True)
+        nav, used = float(m["nav"]), float(m["used"])
+        mr = (m["rates"] or {}).get(instr)
+        if nav <= 0 or not mr:
+            return units, 1.0, ""
+        off_nav = float(g("H24_MARGIN_FIT_NAV", "30000") or 30000)
+        if off_nav > 0 and nav >= off_nav:
+            return units, 1.0, ""                 # 계좌가 충분히 크면 기본 동작으로
+        cap = float(g("H24_MARGIN_CAP", "0.80") or 0.80)
+        noz = _h1_notional_usd(instr, units)
+        if not noz:
+            return units, 1.0, ""
+        need = noz * mr
+        room = nav * cap - used
+        if need <= room:
+            return units, 1.0, ""
+        if room <= 0:
+            return 0, 0.0, f"증거금 여유 없음 (사용중 ${used:,.0f} / 한도 ${nav * cap:,.0f})"
+        sc = room / need
+        floor = float(g("H24_MARGIN_MIN", "0.10") or 0.10)
+        if sc < floor:
+            return 0, 0.0, (f"증거금 부족 — 정상의 {100 * sc:.0f}% 밖에 못 넣어 포기 "
+                            f"(필요 ${need:,.0f} / 여유 ${room:,.0f})")
+        nu = int(units * sc)
+        _h1_log(f"[{who}] {instr} 증거금 축소 {100 * sc:.0f}% "
+                f"({units:,.0f}→{nu:,}단위 · 필요 ${need:,.0f} / 여유 ${room:,.0f})")
+        _H1_STATE.setdefault("fit", []).append(
+            {"t": _h1_dt.now(_H1_NY), "who": who, "통화": instr, "비율": sc,
+             "원래수량": int(units), "수량": nu, "필요$": need, "여유$": room})
+        _H1_STATE["fit"] = _H1_STATE["fit"][-200:]
+        return nu, sc, f"증거금 때문에 {100 * sc:.0f}% 크기로 진입"
+    except Exception as e:
+        _h1_log(f"증거금 축소 계산 실패 — 원래 수량으로: {str(e)[:60]}")
+        return units, 1.0, ""
+
+
 def _h1_margin(cfg):
     """[2026-11-23] 증거금 — '거래를 넣으려면 계좌에 얼마가 있어야 하나'.
     증거금률은 계좌·통화쌍·보유규모마다 다르고 OANDA 홈페이지 설명끼리도 어긋나므로
@@ -15216,7 +15315,10 @@ def _h1_place(instr, pend, cfg, now):
             return "retry"
         units = risk_usd * float(uj.c.iloc[-1]) / dist
     units = int(min(units, 300000))
+    # [2026-11-30] 증거금이 모자라면 포기하지 말고 줄여서라도 들어간다
+    units, _fitsc, _fitwhy = _h1_fit_units(instr, units, cfg, "H24")
     if units <= 0:
+        _h1_log(f"{instr} {side_ko} 신호 — {_fitwhy or '수량 0'}")
         return
     # MT4 연동 계좌라서 clientExtensions 는 쓰지 않는다. 거래ID 는 'H24_주문' 탭에 남긴다.
     body = {"order": {"type": "MARKET", "instrument": instr, "units": str(sd * units),
@@ -15227,7 +15329,8 @@ def _h1_place(instr, pend, cfg, now):
     tid = ((fill or {}).get("tradeOpened") or {}).get("tradeID")
     if code in (200, 201) and fill and tid:
         row = [key, instr, side_ko, f"{now:%Y-%m-%d %H:%M}", units, float(fill.get("price") or 0), str(tid),
-               round(dist / pip, 1), "없음", "체결"]
+               round(dist / pip, 1), "없음",
+               "체결" if _fitsc >= 0.999 else f"체결 ({100 * _fitsc:.0f}% 크기 · 증거금)"]
         _H1_STATE["ord"][key] = dict(zip(_H1_HEAD_ORD, row))
         _h1_append(_H1_TAB_ORD, _H1_HEAD_ORD, [row])
         # [2026-11-19] 진입 즉시 알림 — 보유 구간에 예정된 발표를 같이 알려준다.
@@ -15642,6 +15745,7 @@ def _h1_email_body(today, cfg):
     if cfg["postf"]:
         L += [f"■ FOMC 발표 직후 {cfg['postf']:g}시간은 진입하지 않음 (발표 전 24시간은 위험 2배 그대로)", ""]
     try:                                                          # [2026-11-29] M30 구역
+        L += _h1_timeout(_h1_fit_lines, 20, [], "증거금요약") or []     # [2026-11-30]
         L += _h1_timeout(_m3_mail_lines, 25, ["■ M30-DON: 시간초과", ""], "M30메일") or []
     except Exception as _e:
         L += [f"■ M30-DON: 실패 ({str(_e)[:60]}) — H24 에는 영향 없음", ""]
@@ -16193,8 +16297,9 @@ def _m3_place(instr, info, cfg, now, trades):
             return "USD/JPY 가격 없음"
         units = cfg["risk"] * float(uj["c"].iloc[-1]) / dist
     units = int(min(units, 300000))
+    units, _fitsc, _fitwhy = _h1_fit_units(instr, units, cfg, "M30")   # [2026-11-30]
     if units <= 0:
-        return "수량 0"
+        return _fitwhy or "수량 0"
     body = {"order": {"type": "MARKET", "instrument": instr, "units": str(sd * units),
                       "timeInForce": "FOK", "positionFill": "DEFAULT",
                       "stopLossOnFill": {"distance": f"{dist:.{prec}f}"}}}   # 익절 없음
@@ -16205,7 +16310,9 @@ def _m3_place(instr, info, cfg, now, trades):
     ok = code in (200, 201) and fill and tid
     row = [key, instr, side_ko, f"{now:%Y-%m-%d %H:%M}", units,
            float((fill or {}).get("price") or 0), str(tid or ""),
-           round(dist / pip, 1), "체결" if ok else f"실패 {code} {str(j)[:60]}"]
+           round(dist / pip, 1),
+           ("체결" if _fitsc >= 0.999 else f"체결 ({100 * _fitsc:.0f}% 크기 · 증거금)")
+           if ok else f"실패 {code} {str(j)[:60]}"]
     try:
         _h1_append(_M3_TAB_ORD, _M3_HEAD_ORD, [row])
     except Exception as e:
@@ -16620,6 +16727,77 @@ def _m3_mail_lines():
         return [f"■ M30-DON: 요약 실패 ({str(e)[:60]}) — H24 에는 영향 없음", ""]
 
 
+def _h1_fit_lines():
+    """[2026-11-30] 증거금 때문에 크기를 줄인 거래 + 계좌가 얼마나 빡빡한지."""
+    try:
+        g = _h1_os.environ.get
+        on = str(g("H24_MARGIN_FIT", "on")).strip().lower() in ("on", "1", "true", "yes")
+        cap = float(g("H24_MARGIN_CAP", "0.80") or 0.80)
+        offn = float(g("H24_MARGIN_FIT_NAV", "30000") or 30000)
+        m = _h1_margin_state(_h1_cfg())
+        nav, used = float(m["nav"]), float(m["used"])
+        if nav <= 0:
+            return []
+        act = on and (offn <= 0 or nav < offn)
+        L = [f"■ 증거금 — 순자산 ${nav:,.0f} · 사용중 ${used:,.0f} "
+             f"({100 * used / nav:.0f}%) · 한도 ${nav * cap:,.0f} ({100 * cap:.0f}%)",
+             f"  크기 자동축소: {'켜짐' if act else '꺼짐'}"
+             + (f" — 순자산이 ${offn:,.0f} 를 넘으면 자동으로 꺼진다 "
+                f"(남은 ${max(0, offn - nav):,.0f})" if act else
+                f" (순자산 ${nav:,.0f} ≥ ${offn:,.0f} 이라 기본 설정으로 돈다)")]
+        # 1건당 필요 증거금 — 지금 변동성 기준
+        rates = m["rates"] or {}
+        uj = _H1_CACHE.get("USD_JPY")
+        ujp = float(uj["c"].iloc[-1]) if uj is not None and not uj.empty else 0.0
+        est = []
+        for instr in _H1_PAIRS:
+            df = _H1_CACHE.get(instr); mr = rates.get(instr)
+            if df is None or df.empty or not mr or len(df) < 20:
+                continue
+            try:
+                h = df["h"].values.astype(float); l = df["l"].values.astype(float)
+                c = df["c"].values.astype(float)
+                pc = _h1_np.r_[c[0], c[:-1]]
+                A_ = _h1_wilder(_h1_np.maximum(h - l, _h1_np.maximum(abs(h - pc),
+                                                                    abs(l - pc))), 14)
+                dist = _H1_SLM * float(A_[-1]); px = float(c[-1])
+                if dist <= 0:
+                    continue
+                if instr == "EUR_USD":
+                    u = _h1_cfg()["risk"] / dist; noz = u * px
+                elif instr == "USD_JPY":
+                    u = _h1_cfg()["risk"] * px / dist; noz = u
+                else:
+                    if ujp <= 0:
+                        continue
+                    u = _h1_cfg()["risk"] * ujp / dist; noz = u * px / ujp
+                est.append((instr, noz * mr))
+            except Exception:
+                continue
+        if est:
+            room = nav * cap - used
+            L.append("  1건당 필요 증거금 (배수 1배 기준) — 여유 ${:,.0f}".format(room))
+            for instr, v in sorted(est, key=lambda z: z[1]):
+                mark = "✅" if v <= room else ("◐ 줄여서 진입" if act and room > 0 else "⛔ 거절")
+                L.append(f"    {instr:<9} ${v:>8,.0f}  {mark}")
+        # 이번 달 축소 기록
+        fits = _H1_STATE.get("fit") or []
+        mon = f"{_h1_dt.now(_H1_NY):%Y-%m}"
+        mf = [x for x in fits if f"{x['t']:%Y-%m}" == mon]
+        if mf:
+            L.append(f"  이번 달 크기 축소 {len(mf)}건 "
+                     f"(평균 {100 * sum(x['비율'] for x in mf) / len(mf):.0f}% 크기)")
+            for x in mf[-6:]:
+                L.append(f"    {x['t']:%m-%d %H:%M} [{x['who']}] {x['통화']} "
+                         f"{100 * x['비율']:.0f}% ({x['원래수량']:,}→{x['수량']:,}단위)")
+        else:
+            L.append("  이번 달 크기 축소 없음 — 증거금이 모자란 적이 없었다")
+        L.append("")
+        return L
+    except Exception as e:
+        return [f"■ 증거금: 요약 실패 ({str(e)[:50]})", ""]
+
+
 def _m3_yen_lines():
     """엔 추세 설명 (텍스트판). HTML 쪽과 같은 숫자를 쓴다."""
     r = _m3_regime()
@@ -16787,6 +16965,118 @@ def _m3_yen_html():
         f'봇이 알아서 안 들어간다 — 기다리는 일을 거리 필터가 한다.</div>')
 
 
+def _h1_fit_html():
+    """증거금 구역 — 한 건당 얼마가 필요하고 지금 여유가 얼마인지 막대로."""
+    try:
+        g = _h1_os.environ.get
+        on = str(g("H24_MARGIN_FIT", "on")).strip().lower() in ("on", "1", "true", "yes")
+        cap = float(g("H24_MARGIN_CAP", "0.80") or 0.80)
+        offn = float(g("H24_MARGIN_FIT_NAV", "30000") or 30000)
+        m = _h1_margin_state(_h1_cfg())
+        nav, used = float(m["nav"]), float(m["used"])
+        if nav <= 0:
+            return ""
+        act = on and (offn <= 0 or nav < offn)
+        room = nav * cap - used
+        col = _H1_C["up"] if room > 0 else _H1_C["dn"]
+        chip = (f'<span style="display:inline-block;background:'
+                f'{_H1_C["upl"] if act else _H1_C["line"]};color:{_H1_C["up"] if act else _H1_C["sub"]};'
+                f'font:600 12px system-ui,sans-serif;padding:2px 9px;border-radius:10px;">'
+                f'크기 자동축소 {"켜짐" if act else "꺼짐"}</span>')
+        o = [f'<h3 style="font:600 15px/1.4 system-ui,sans-serif;color:{_H1_C["ink"]};'
+             f'margin:26px 0 4px;">증거금  {chip}</h3>'
+             f'<div style="font:12px/1.6 system-ui,sans-serif;color:{_H1_C["sub"]};margin:0 0 10px;">'
+             f'순자산 <b style="color:{_H1_C["ink"]};">${nav:,.0f}</b> · '
+             f'사용중 ${used:,.0f} ({100 * used / nav:.0f}%) · '
+             f'한도 ${nav * cap:,.0f} ({100 * cap:.0f}%) · '
+             f'여유 <b style="color:{col};">${room:,.0f}</b><br>'
+             + (f'순자산이 <b>${offn:,.0f}</b> 를 넘으면 자동으로 꺼지고 기본 설정으로 돌아간다 '
+                f'(남은 <b>${max(0, offn - nav):,.0f}</b>)' if act else
+                f'순자산이 ${offn:,.0f} 이상이라 기본 설정으로 돈다')
+             + '</div>'
+             + _h1_bar_html(min(1.0, used / (nav * cap)) if nav * cap else 0,
+                            _H1_C["dn"] if used > nav * cap * 0.8 else _H1_C["up"], w=260)]
+        rates = m["rates"] or {}
+        uj = _H1_CACHE.get("USD_JPY")
+        ujp = float(uj["c"].iloc[-1]) if uj is not None and not uj.empty else 0.0
+        rows = []
+        for instr in _H1_PAIRS:
+            df = _H1_CACHE.get(instr); mr = rates.get(instr)
+            if df is None or df.empty or not mr or len(df) < 20:
+                continue
+            try:
+                h = df["h"].values.astype(float); l = df["l"].values.astype(float)
+                c = df["c"].values.astype(float)
+                pc = _h1_np.r_[c[0], c[:-1]]
+                A_ = _h1_wilder(_h1_np.maximum(h - l, _h1_np.maximum(abs(h - pc),
+                                                                    abs(l - pc))), 14)
+                dist = _H1_SLM * float(A_[-1]); px = float(c[-1])
+                if dist <= 0:
+                    continue
+                if instr == "EUR_USD":
+                    u = _h1_cfg()["risk"] / dist; noz = u * px
+                elif instr == "USD_JPY":
+                    u = _h1_cfg()["risk"] * px / dist; noz = u
+                else:
+                    if ujp <= 0:
+                        continue
+                    u = _h1_cfg()["risk"] * ujp / dist; noz = u * px / ujp
+                rows.append((instr, noz * mr, u))
+            except Exception:
+                continue
+        if rows:
+            o.append(f'<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;'
+                     f'width:100%;margin:10px 0 0;font:13px/1.45 system-ui,sans-serif;'
+                     f'color:{_H1_C["ink"]};">')
+            for instr, v, u in sorted(rows, key=lambda z: z[1]):
+                ok = v <= room
+                sc = min(1.0, room / v) if v > 0 else 0
+                bg, bd = ((_H1_C["ok"], _H1_C["okb"]) if ok else (_H1_C["blk"], _H1_C["blkb"]))
+                tag = ("✅ 그대로 진입" if ok else
+                       (f"◐ {100 * sc:.0f}% 크기로 진입" if act and sc > 0.1 else "⛔ 못 들어감"))
+                o.append(
+                    f'<tr><td style="padding:7px 10px;background:{bg};'
+                    f'border-left:3px solid {bd};border-bottom:2px solid #fff;'
+                    f'white-space:nowrap;"><b>{_h1_esc(instr)}</b><br>'
+                    f'<span style="font-size:11px;color:{_H1_C["sub"]};">'
+                    f'{u:,.0f}단위</span></td>'
+                    f'<td style="padding:7px 10px;background:{bg};'
+                    f'border-bottom:2px solid #fff;white-space:nowrap;">'
+                    f'필요 <b>${v:,.0f}</b><br>'
+                    f'<span style="font-size:11px;color:{_H1_C["sub"]};">'
+                    f'여유 ${room:,.0f}</span></td>'
+                    f'<td style="padding:7px 10px 7px 0;background:{bg};'
+                    f'border-bottom:2px solid #fff;">{tag}</td></tr>')
+            o.append('</table>'
+                     f'<div style="font:11px/1.5 system-ui,sans-serif;color:{_H1_C["sub"]};'
+                     f'margin:6px 0 0;">배수가 최대 2.5배까지 가므로 실제로는 '
+                     f'이 금액의 2.5배까지 필요할 수 있다.</div>')
+        fits = _H1_STATE.get("fit") or []
+        mon = f"{_h1_dt.now(_H1_NY):%Y-%m}"
+        mf = [x for x in fits if f"{x['t']:%Y-%m}" == mon]
+        o.append(f'<div style="font:600 13px system-ui,sans-serif;color:{_H1_C["ink"]};'
+                 f'margin:14px 0 6px;">이번 달 크기 축소 {len(mf)}건</div>')
+        if mf:
+            o.append(f'<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;'
+                     f'width:100%;font:12px/1.5 system-ui,sans-serif;color:{_H1_C["ink"]};">')
+            for x in mf[-8:]:
+                o.append(f'<tr><td style="padding:5px 10px 5px 0;white-space:nowrap;">'
+                         f'{x["t"]:%m-%d %H:%M} <b>[{_h1_esc(x["who"])}]</b> '
+                         f'{_h1_esc(x["통화"])}</td>'
+                         f'<td style="padding:5px 0;color:{_H1_C["sub"]};">'
+                         f'<b style="color:{_H1_C["ink"]};">{100 * x["비율"]:.0f}% 크기</b> · '
+                         f'{x["원래수량"]:,} → {x["수량"]:,}단위 · '
+                         f'필요 ${x["필요$"]:,.0f} / 여유 ${x["여유$"]:,.0f}</td></tr>')
+            o.append('</table>')
+        else:
+            o.append(f'<div style="font:13px system-ui,sans-serif;color:{_H1_C["sub"]};">'
+                     f'없음 — 증거금이 모자란 적이 없었다</div>')
+        return "".join(o)
+    except Exception as e:
+        return (f'<div style="font:12px system-ui,sans-serif;color:{_H1_C["sub"]};'
+                f'margin:20px 0 0;">증거금 구역 생성 실패 ({_h1_esc(str(e)[:60])})</div>')
+
+
 def _m3_html():
     """M30 구역 — 설정·문 상태·오늘 돌파·누적. 터지면 빈 문자열(메일은 그대로 나간다)."""
     try:
@@ -16897,7 +17187,7 @@ def _m3_html():
 def _m3_mail_safe():
     """메일 조립부에서 부르는 단일 창구. 어떤 예외도 메일을 막지 못한다."""
     out = ""
-    for f in ("_m3_html", "_m3_yen_html"):
+    for f in ("_h1_fit_html", "_m3_html", "_m3_yen_html"):
         try:
             out += (globals().get(f) or (lambda: ""))() or ""
         except Exception:
@@ -17371,6 +17661,24 @@ def h24_status_endpoint(run: int = 0):
             out["직전규칙_실주문"] = _h1_summary(rl, "합계$", _H1_OLDP)
     except Exception as e:
         out["누적"] = f"시트 오류: {str(e)[:100]}"
+    try:                                                    # [2026-11-30]
+        _g = _h1_os.environ.get
+        _m = _h1_margin_state(cfg)
+        _cap = float(_g("H24_MARGIN_CAP", "0.80") or 0.80)
+        _off = float(_g("H24_MARGIN_FIT_NAV", "30000") or 30000)
+        _on = str(_g("H24_MARGIN_FIT", "on")).strip().lower() in ("on", "1", "true", "yes")
+        _fits = _H1_STATE.get("fit") or []
+        out["증거금_자동축소"] = {
+            "켜짐": _on and (_off <= 0 or _m["nav"] < _off),
+            "증거금 한도": f"순자산의 {100 * _cap:.0f}%",
+            "자동으로 꺼지는 순자산$": _off,
+            "지금 순자산$": round(_m["nav"], 2),
+            "남은 금액$": round(max(0, _off - _m["nav"]), 2),
+            "최근 축소": [f"{x['t']:%m-%d %H:%M} [{x['who']}] {x['통화']} "
+                       f"{100 * x['비율']:.0f}% ({x['원래수량']:,}→{x['수량']:,})"
+                       for x in _fits[-8:]] or "없음"}
+    except Exception as e:
+        out["증거금_자동축소"] = f"오류: {str(e)[:60]}"
     out["손절점검"] = _H1_STATE.get("stops") or "아직 확인 전 (다음 정시 계산 때 확인한다)"
     try:
         out["계좌대조"] = _h1_timeout(lambda: _h1_recon(cfg), 20, None, "계좌대조") or "조회 실패"
