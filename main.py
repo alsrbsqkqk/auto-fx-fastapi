@@ -14877,22 +14877,36 @@ def _h1_recon(cfg):
     if not a:
         return {"상태": f"계좌 조회 실패 {code}"}
     acct = float(a.get("pl") or 0) + float(a.get("financing") or 0)
-    sheet = 0.0
+    # [2026-12-01] **두 전략을 합쳐서** 비교한다. 예전엔 H24 시트만 더해서
+    #   M30 손익만큼 늘 어긋났다 (12-01 기준 -210.19$ = M30 손절 두 건).
+    sheet = h24 = m30 = 0.0
     for r in (_h1_rows(_H1_TAB_LIVE, _H1_HEAD_LIVE) or []):
         try:
-            sheet += float(r.get("합계$") or 0)
+            h24 += float(r.get("합계$") or 0)
         except Exception:
             continue
+    try:
+        for r in (_h1_rows(_M3_TAB_LIVE, _M3_HEAD_LIVE) or []):
+            try:
+                m30 += float(r.get("합계$") or 0)
+            except Exception:
+                continue
+    except Exception:
+        m30 = 0.0
+    sheet = h24 + m30
     unreal = 0.0
     for o in (_h1_open_live(cfg) or []):
         if isinstance(o, dict):
             unreal += float(o.get("평가손익$") or 0)
     return {"시트_실주문_합계$": round(sheet, 2),
+            "  ├ H24$": round(h24, 2),
+            "  └ M30$": round(m30, 2),
             "계좌_실현누적$(스왑포함)": round(acct, 2),
             "차이$": round(acct - sheet, 2),
             "열린거래_평가손익$": round(unreal, 2),
             "순자산$": round(float(a.get("NAV") or 0), 2),
-            "읽는법": "차이가 0 이 아니면 ⓐ 아직 기록 안 된 청산 ⓑ 봇 밖 거래 ⓒ 이전 전략 거래"}
+            "읽는법": "H24+M30 을 합쳐서 계좌와 맞춘다. 차이가 0 이 아니면 "
+                    "ⓐ 아직 기록 안 된 청산 ⓑ 봇 밖 거래 ⓒ 이전 전략 거래"}
 
 
 def _h1_sig_rows(cfg, rows):
@@ -16142,7 +16156,9 @@ _M3_HEAD_SIG = ["키", "시각ET", "통화", "방향", "결과", "차단사유",
                 "거래량비", "200EMA거리", "일봉추세", "금리방향", "기록시각"]
 _M3_LOCK = _h1_threading.Lock()
 _M3_STATE = {"last_bar": None, "ord": None, "rec_live": None, "armed": {}, "log": [],
-             "sig": [], "last_sheet": None}
+             "sig": [], "last_sheet": None,
+             # [2026-12-01] 'M30_실주문' 에 이미 적힌 키 (시트를 매 틱 읽지 않으려고)
+             "live_done": None}
 _M3_CACHE = {}
 
 
@@ -16182,6 +16198,15 @@ def _m3_cfg():
         "use_ema": on("M30_USE_EMA", "on"),
         "use_carry": on("M30_USE_CARRY", "on"),
         "usd_cap": int(float(g("M30_USD_CAP", "2") or 0)),
+        # [2026-12-01] 발표 직전 진입 금지 (형님 요청).
+        #   FOMC 는 발표일 14:00 ET, BOJ 는 발표일(JST) 정오 = **전날 22:00 ET** 기준.
+        #   0 으로 두면 꺼진다.
+        #   ⚠️ 검증 결과는 '기각' 이었다 — BOJ 전 24h 가 설계셋 92.8% 였지만
+        #      검증셋 72.1% 로 95% 기준 미달. 손실이 난 EUR_JPY·AUD_JPY 는 각 9건뿐이고
+        #      USD_JPY 는 BOJ 직전에도 평균R +0.172 로 플러스였다.
+        #      그래도 쓰기로 한 건 사람 판단이다. 끄려면 두 값을 0 으로.
+        "pre_fomc": float(g("M30_PRE_FOMC", "24") or 0),
+        "pre_boj": float(g("M30_PRE_BOJ", "24") or 0),
         "sheet": on("M30_SHEET", "on"),
         "stop_nav": float(g("H24_STOP_NAV", "0") or 0),   # 중단선은 H24 와 공유 (계좌가 하나다)
         # [2026-11-29 버그수정] H24 와 **같은 변수**를 읽는다. 처음에 OANDA_ACCOUNT_ID 를
@@ -16222,6 +16247,37 @@ def _m3_fetch(instr):
         df = df[~df.index.duplicated(keep="last")].sort_index().tail(4000)
         _M3_CACHE[instr] = df
     return _M3_CACHE.get(instr)
+
+
+def _m3_evt_times(cfg=None):
+    """발표 시각을 ET 로. FOMC = 그날 14:00 ET · BOJ = **전날 22:00 ET** (JST 정오)."""
+    try:
+        h = cfg if cfg is not None else _h1_cfg()
+        f = [_h1_pd.Timestamp(f"{d} 14:00", tz=_H1_NY) for d in (h.get("fomc") or [])]
+        b = [_h1_pd.Timestamp(f"{d} 00:00", tz=_H1_NY) - _h1_pd.Timedelta(hours=2)
+             for d in (h.get("boj") or [])]
+        return f, b
+    except Exception:
+        return [], []
+
+
+def _m3_evt_block(t, cfg):
+    """t(봉 닫힌 시각)가 발표 직전 금지 구간인가. 사유 문자열 또는 None."""
+    try:
+        pf, pb = float(cfg.get("pre_fomc") or 0), float(cfg.get("pre_boj") or 0)
+        if pf <= 0 and pb <= 0:
+            return None
+        f, b = _m3_evt_times()
+        t = _h1_pd.Timestamp(t)
+        for e in (f if pf > 0 else []):
+            if e - _h1_pd.Timedelta(hours=pf) < t <= e:
+                return f"FOMC 직전 금지 ({e:%m-%d %H:%M} ET 발표, {pf:g}시간 전부터)"
+        for e in (b if pb > 0 else []):
+            if e - _h1_pd.Timedelta(hours=pb) < t <= e:
+                return f"BOJ 직전 금지 ({e:%m-%d %H:%M} ET 발표, {pb:g}시간 전부터)"
+        return None
+    except Exception:
+        return None
 
 
 def _m3_signal(instr, df, dc, cfg, cdir):
@@ -16281,6 +16337,10 @@ def _m3_signal(instr, df, dc, cfg, cdir):
     # ③ 거래량
     if cfg["use_vol"] and not (v[i] > vm[i] * cfg["volk"]):
         why.append("거래량 미달")
+    # ④ 발표 직전 금지 [2026-12-01]
+    _eb = _m3_evt_block(info["bar"], cfg)
+    if _eb:
+        why.append(_eb)
     info.update(sd=sd, 일봉추세=("상승" if dup else ("하락" if dup is not None else "?")),
                 금리방향=("매수" if cdir > 0 else ("매도" if cdir < 0 else "모름")),
                 why=why)
@@ -16364,7 +16424,7 @@ def _m3_place(instr, info, cfg, now, trades):
     except Exception as e:
         _m3_log(f"주문 기록 실패: {str(e)[:60]}")
     if _M3_STATE["ord"] is None:
-        _M3_STATE["ord"] = {}
+        _m3_ord_load(cfg)                              # [2026-12-01] 시트에서 먼저 복원
     _M3_STATE["ord"][key] = dict(zip(_M3_HEAD_ORD, row))
     if ok:
         _M3_STATE["armed"].setdefault(instr, {"L": True, "S": True})["L" if sd == 1 else "S"] = False
@@ -16576,6 +16636,9 @@ def _m3_scan_hist(instr, df, dc, cfg, cdir, start):
             why.append("금리 내는 방향")
         if cfg["use_vol"] and not (v[i] > vm[i] * cfg["volk"]):
             why.append("거래량 미달")
+        _eb = _m3_evt_block(_h1_pd.Timestamp(idx[i]) + _h1_pd.Timedelta(minutes=30), cfg)
+        if _eb:
+            why.append(_eb)                              # [2026-12-01] 발표 직전 금지
         info = {"상단": float(up[i]), "하단": float(dn[i]), "중앙": float(mid),
                 "종가": float(c[i]), "atr": float(A[i]),
                 "거래량비": round(float(v[i] / vm[i]) if vm[i] else 0, 2),
@@ -16750,6 +16813,11 @@ def _m3_exit_watch(cfg):
             ot = _h1_pd.Timestamp(t["openTime"]).tz_convert(_H1_NY)
             ct = (_h1_pd.Timestamp(t["closeTime"]).tz_convert(_H1_NY)
                   if t.get("closeTime") else None)
+            # [2026-12-01] 오래 전에 끝난 거래는 알리지 않는다.
+            #   _m3_ord_load 가 시트에서 과거 주문까지 되살리므로, 이 가드가 없으면
+            #   재배포할 때마다 지난 거래 알림이 한꺼번에 날아간다.
+            if ct is not None and (_h1_dt.now(_H1_NY) - ct).total_seconds() > 6 * 3600:
+                continue
             _h1_exit_alert("M30", t.get("instrument"), "매수" if u > 0 else "매도",
                            abs(u), float(t.get("price") or 0),
                            float(t.get("averageClosePrice") or 0),
@@ -16759,39 +16827,129 @@ def _m3_exit_watch(cfg):
         _m3_log(f"청산 감시 실패: {str(e)[:60]}")
 
 
+def _m3_ord_load(cfg):
+    """[2026-12-01] 뜰 때 'M30_주문' 탭에서 주문 기억을 되살린다.
+
+    왜 필요한가: _M3_STATE["ord"] 는 **메모리뿐**이었다. Render 가 재배포·재시작하면
+    통째로 날아가고, 그러면 그 전에 들어간 거래는
+      · 'M30_실주문' 탭에 영원히 안 적히고 (키를 못 찾아 짝을 못 맞춘다)
+      · 'M30_신호' 탭의 '실제 체결' 연결도 끊긴다.
+    주문 자체는 'M30_주문' 탭에 이미 남아 있으니 거기서 다시 읽으면 된다."""
+    if _M3_STATE["ord"] is not None:
+        return _M3_STATE["ord"]
+    _M3_STATE["ord"] = {}
+    if not cfg.get("sheet"):
+        return _M3_STATE["ord"]
+    try:
+        rows = _h1_rows(_M3_TAB_ORD, _M3_HEAD_ORD) or []
+    except Exception as e:
+        _m3_log(f"주문 기억 복원 실패: {str(e)[:60]}")
+        return _M3_STATE["ord"]
+    n = 0
+    for r in rows:
+        k = str(r.get("키") or "")
+        # 체결된 주문만. 실패 행은 거래ID 가 비어 있다.
+        if not k or not str(r.get("거래ID") or "").strip():
+            continue
+        if not str(r.get("결과") or "").startswith("체결"):
+            continue
+        _M3_STATE["ord"][k] = dict(r)
+        n += 1
+    if n:
+        _m3_log(f"주문 기억 복원 {n}건 (시트 M30_주문)")
+    # [2026-12-01] 이미 'M30_실주문' 에 적힌 거래는 알림도 이미 갔다 — 다시 알리지 않는다.
+    try:
+        d = _m3_live_done(cfg)
+        if d:
+            _M3_STATE.setdefault("alerted", set()).update(d)
+    except Exception:
+        pass
+    return _M3_STATE["ord"]
+
+
+def _m3_live_done(cfg):
+    """이미 'M30_실주문' 에 적혀 있는 키. 한 번만 읽고 메모리에 들고 간다."""
+    d = _M3_STATE.get("live_done")
+    if d is not None:
+        return d
+    try:
+        d = {str(r.get("키") or "") for r in (_h1_rows(_M3_TAB_LIVE, _M3_HEAD_LIVE) or [])}
+    except Exception:
+        return None                                    # 못 읽었으면 이번엔 건너뛴다
+    _M3_STATE["live_done"] = d
+    return d
+
+
 def _m3_sync_live(cfg):
-    """닫힌 M30 거래를 'M30_실주문' 탭에 기록. 하루 한 번."""
-    if not cfg["sheet"] or not _M3_STATE["ord"]:
+    """닫힌 M30 거래를 'M30_실주문' 탭에 기록.
+
+    [2026-12-01] 예전엔 **하루 한 번**이었다. 그래서 그날 첫 틱이 돈 뒤에 청산된 거래는
+      다음 날까지 시트에 안 보였다 (12-01 03:01 USD/JPY 손절이 바로 그 경우).
+      이제 청산되면 그 틱에 쓴다. 적을 게 없으면 OANDA·시트를 아예 안 건드린다."""
+    if not cfg["sheet"] or not cfg.get("account"):
         return
-    today = _h1_dt.now(_H1_NY).date()
-    if _M3_STATE.get("last_sheet") == today:
+    od = _m3_ord_load(cfg)
+    if not od:
+        return
+    done = _m3_live_done(cfg)
+    if done is None:
+        return
+    # 아직 시트에 안 적힌 주문이 하나도 없으면 여기서 끝 — 호출 비용 0
+    pend = {str(v.get("거래ID")): v for k, v in od.items()
+            if v.get("거래ID") and k not in done}
+    if not pend:
         return
     code, j = _h1_api("GET", f"/v3/accounts/{cfg['account']}/trades",
                       params={"state": "CLOSED", "count": 200})
     if code != 200:
         return
-    try:
-        have = {r["키"] for r in (_h1_rows(_M3_TAB_LIVE, _M3_HEAD_LIVE) or [])}
-    except Exception:
-        return
-    byid = {str(v.get("거래ID")): v for v in _M3_STATE["ord"].values() if v.get("거래ID")}
     rows = []
-    for t in j.get("trades", []):
-        rec = byid.get(str(t.get("id")))
-        if not rec or rec["키"] in have:
+    for t in (j or {}).get("trades", []):
+        rec = pend.get(str(t.get("id")))
+        if not rec:
             continue
         pl = float(t.get("realizedPL") or 0); fin = float(t.get("financing") or 0)
+        # [2026-12-01 버그수정] 청산시각을 **ET 로 환산**한다.
+        #   예전엔 OANDA 가 준 UTC 문자열을 그대로 적어서, 같은 줄 안에서
+        #   진입시각(ET)과 청산시각(UTC)이 5시간 어긋났다. H24_실주문 은 처음부터
+        #   ET 로 적고 있었다 — 그쪽에 맞춘다.
+        try:
+            _ct = f"{_h1_pd.Timestamp(t['closeTime']).tz_convert(_H1_NY):%Y-%m-%d %H:%M}"
+        except Exception:
+            _ct = str(t.get("closeTime") or "")[:16].replace("T", " ")
         rows.append([rec["키"], rec["통화"], rec["방향"], rec["주문시각"], rec["수량"],
-                     rec["체결가"], str(t.get("closeTime") or "")[:16].replace("T", " "),
+                     rec["체결가"], _ct,
                      float(t.get("averageClosePrice") or 0), round(pl, 2), round(fin, 2),
                      round(pl + fin, 2), f"{_h1_dt.now(_H1_NY):%Y-%m-%d %H:%M}"])
-    if rows:
-        try:
-            _h1_append(_M3_TAB_LIVE, _M3_HEAD_LIVE, rows)
-            _m3_log(f"실주문 {len(rows)}건 기록")
-        except Exception as e:
-            _m3_log(f"실주문 기록 실패: {str(e)[:60]}")
-    _M3_STATE["last_sheet"] = today
+    if not rows:
+        return
+    try:
+        _h1_append(_M3_TAB_LIVE, _M3_HEAD_LIVE, rows)
+        for r in rows:
+            _M3_STATE["live_done"].add(r[0])
+        _m3_log(f"실주문 {len(rows)}건 기록 (청산 즉시)")
+    except Exception as e:
+        _m3_log(f"실주문 기록 실패: {str(e)[:60]}")
+
+
+def _m3_next_evt(cfg):
+    """다음 발표와 금지가 시작되는 시각 — 메일·상태창용 한 줄."""
+    now = _h1_dt.now(_H1_NY)
+    f, b = _m3_evt_times()
+    out = []
+    for nm, evs, hrs in (("FOMC", f, float(cfg.get("pre_fomc") or 0)),
+                         ("BOJ", b, float(cfg.get("pre_boj") or 0))):
+        nxt = [e for e in evs if e >= now]
+        if not nxt or hrs <= 0:
+            continue
+        e = nxt[0]; st_ = e - _h1_pd.Timedelta(hours=hrs)
+        if now >= st_:
+            out.append(f"{nm} {e:%m-%d %H:%M} ET — 지금 금지 중 "
+                       f"(발표까지 {(e - now).total_seconds() / 3600:.1f}시간)")
+        else:
+            out.append(f"{nm} {e:%m-%d %H:%M} ET (금지 시작 {st_:%m-%d %H:%M} ET, "
+                       f"{(st_ - now).total_seconds() / 3600:.0f}시간 뒤)")
+    return " · ".join(out)
 
 
 def _m3_mail_lines():
@@ -16802,6 +16960,15 @@ def _m3_mail_lines():
              f"거래당 ${cfg['risk']:,.0f} · 돈치안 {cfg['don']} · 손절 {cfg['slm']:g}ATR · "
              f"보유 {cfg['maxbars']}봉({cfg['maxbars'] / 2:g}시간) · 거리≥{cfg['farmin']:g} · "
              f"{'·'.join(cfg['pairs'])}"]
+        if cfg.get("pre_fomc") or cfg.get("pre_boj"):
+            L.append(f"  발표 직전 금지: FOMC {cfg['pre_fomc']:g}시간 전 · "
+                     f"BOJ {cfg['pre_boj']:g}시간 전")
+            try:
+                _nx = _m3_next_evt(cfg)
+                if _nx:
+                    L.append(f"    다음: {_nx}")
+            except Exception:
+                pass
         rows = _h1_rows(_M3_TAB_LIVE, _M3_HEAD_LIVE) or []
         mine = [r for r in rows if str(r.get("키", "")).startswith(_M3_KEYP)]
         if mine:
@@ -17479,6 +17646,28 @@ def _m3_html():
              f'보유 {cf["maxbars"]}봉({cf["maxbars"] / 2:g}시간) · 추세확립 거리≥{cf["farmin"]:g} · '
              f'{_h1_esc(" · ".join(cf["pairs"]))}<br>'
              f'H24 와 <b>별개 경로</b>로 돈다 — 한쪽이 멈춰도 다른 쪽은 계속 간다.</div>']
+        # [2026-12-01] 발표 직전 금지 — 지금 금지 중인지 한눈에
+        if cf.get("pre_fomc") or cf.get("pre_boj"):
+            try:
+                _nxt = _m3_next_evt(cf) or "예정 없음"
+            except Exception:
+                _nxt = "계산 실패"
+            _nw = "지금 금지 중" in _nxt
+            _bg, _bd = ((_H1_C["blk"], _H1_C["blkb"]) if _nw
+                        else (_H1_C["ok"], _H1_C["okb"]))
+            o.append(f'<div style="background:{_bg};border:1px solid {_bd};border-radius:8px;'
+                     f'padding:9px 11px;margin:0 0 12px;font:12px/1.6 system-ui,sans-serif;'
+                     f'color:{_H1_C["ink"]};">'
+                     f'<b>발표 직전에는 새로 안 들어간다</b> — '
+                     f'FOMC {cf["pre_fomc"]:g}시간 전 · 일본은행 {cf["pre_boj"]:g}시간 전<br>'
+                     f'<span style="color:{_H1_C["sub"]};">'
+                     f'{_h1_esc(_nxt)}</span><br>'
+                     f'<span style="color:{_H1_C["sub"]};">'
+                     f'발표 때는 가격이 몇 초에 수십 핍씩 튄다. 손절은 걸려 있지만 '
+                     f'그 가격에 못 막히고 더 아래에서 막힐 수 있다 — 그래서 '
+                     f'발표 전에는 새 거래를 아예 안 만든다. '
+                     f'<b>이미 들고 있는 거래는 그대로 간다</b> (손절은 계속 작동).'
+                     f'</span></div>')
         # ① 문 상태
         gates = _m3_gate_now(cf)
         if gates:
@@ -17989,6 +18178,9 @@ def h24_status_endpoint(run: int = 0):
                        "거래당위험$": c["risk"], "돈치안": c["don"],
                        "손절ATR": c["slm"], "보유봉": f"{c['maxbars']}봉 ({c['maxbars'] / 2:g}시간)",
                        "추세확립거리하한": c["farmin"], "통화쌍": list(c["pairs"]),
+                       "발표직전금지": (f"FOMC {c['pre_fomc']:g}시간 전 · BOJ {c['pre_boj']:g}시간 전"
+                                  if (c.get("pre_fomc") or c.get("pre_boj")) else "끔"),
+                       "다음발표금지": (_m3_next_evt(c) or "예정 없음"),
                        "필터": ("일봉200EMA " + ("켬" if c["use_ema"] else "끔")
                               + " · 금리방향 " + ("켬" if c["use_carry"] else "끔")
                               + " · " + (f"거래량>EMA20×{c['volk']:g}" if c["use_vol"] else "거래량 끔")),
