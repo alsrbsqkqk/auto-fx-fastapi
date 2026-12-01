@@ -13964,6 +13964,45 @@ def _h1_event_lines(a, b, extra=None, pair=None):
     return L
 
 
+def _h1_exit_alert(who, instr, side, units, entry_px, exit_px, pl, fin, ot, ct, risk=None):
+    """[2026-11-30] 거래가 끝나면 바로 알린다. 왜 끝났는지·얼마인지 한눈에.
+
+    왜 필요: 예전에는 **진입 알림만** 있었다 (그것도 H24 만). 거래가 손절로 끝났는지
+    시간청산으로 끝났는지 알려면 다음 날 메일이나 시트를 봐야 했다."""
+    try:
+        tot = (pl or 0) + (fin or 0)
+        hrs = (ct - ot).total_seconds() / 3600 if (ot is not None and ct is not None) else None
+        pipmv = None
+        try:
+            pip = _H1_PAIRS.get(instr, (0.0001,))[0]
+            sd = 1 if side == "매수" else -1
+            pipmv = (float(exit_px) - float(entry_px)) / pip * sd
+        except Exception:
+            pass
+        # 손절인지 시간청산인지 — 보유시간으로 가른다 (상한의 95% 넘으면 시간청산)
+        cap = (_M3_MAXB() if who == "M30" else _H1_MAXBARS)
+        why = "시간청산" if (hrs is not None and hrs >= cap * 0.95) else (
+            "손절" if tot < 0 else "청산")
+        mark = "✅" if tot > 0 else ("🔻" if tot < 0 else "➖")
+        body = (f"{instr} {side} {units:,.0f}단위\n"
+                f"산 가격 {entry_px} → 청산 {exit_px}"
+                + (f"  ({pipmv:+.1f}pip)" if pipmv is not None else "") + "\n"
+                f"실현손익 {pl:+,.2f}$" + (f" · 스왑 {fin:+,.2f}$" if fin else "")
+                + f" · 합계 **{tot:+,.2f}$**\n"
+                f"진입 {ot:%m-%d %H:%M} → 청산 {ct:%m-%d %H:%M} ET"
+                + (f" ({hrs:.1f}시간 보유)" if hrs is not None else "") + "\n"
+                f"끝난 이유: {why}\n\n")
+        if tot < 0:
+            body += ("손절은 설계된 크기다. 10번 중 6~7번은 이렇게 끝난다.\n"
+                     "크게 버는 몇 건이 전체를 만드는 구조라 한 건으로 판단하지 않는다.\n")
+        else:
+            body += "익절은 없다. 손절에 닿거나 보유 상한이 지나야 끝난다.\n"
+        _h1_alert(f"{mark} 거래 종료 [{who}] {instr} {side} {tot:+,.0f}$", body,
+                  key=f"exit-{who}-{instr}-{ot:%Y%m%d%H%M}", every=60)
+    except Exception as e:
+        _h1_log(f"청산 알림 실패: {str(e)[:60]}")
+
+
 def _h1_alert(title, body, key=None, every=3600):
     """즉시 알림 메일. 같은 key 는 every 초에 한 번만 보낸다."""
     now = _h1_dt.now(_H1_NY)
@@ -15450,6 +15489,12 @@ def _h1_sync_closed(cfg, sim_by_key):
             mf, ma = _h1_mfe(t.get("instrument"), 1 if units > 0 else -1, float(t.get("price") or 0), slp * pip, ot, ct)
         except Exception:
             mf, ma, slp = "", "", ""
+        try:                                            # [2026-11-30] 청산 즉시 알림
+            _h1_exit_alert("H24", t.get("instrument"), "매수" if units > 0 else "매도",
+                           abs(units), float(t.get("price") or 0),
+                           float(t.get("averageClosePrice") or 0), pl, fin, ot, ct)
+        except Exception as _e:
+            _h1_log(f"H24 청산 알림 실패: {str(_e)[:60]}")
         mfe_rows.append([key, t.get("instrument"), "매수" if units > 0 else "매도", f"{ot:%Y-%m-%d %H:%M}",
                          f"{ct:%Y-%m-%d %H:%M}" if ct is not None else "", float(t.get("price") or 0),
                          float(t.get("averageClosePrice") or 0), slp, mf, ma, round(tot, 2), f"{now:%Y-%m-%d %H:%M}"])
@@ -16325,8 +16370,39 @@ def _m3_place(instr, info, cfg, now, trades):
         _M3_STATE["armed"].setdefault(instr, {"L": True, "S": True})["L" if sd == 1 else "S"] = False
         _m3_log(f"✅ {instr} {side_ko} {units:,}단위 @ {float(fill.get('price')):.{prec}f} "
                 f"손절 {dist / pip:.1f}pip")
+        try:                                            # [2026-11-30] 진입 즉시 알림
+            _fp = float(fill.get("price") or 0)
+            _sl = _fp - sd * dist
+            _ex = now + _h1_pd.Timedelta(hours=cfg["maxbars"] / 2)
+            _risk = cfg["risk"] * (_fitsc if _fitsc < 0.999 else 1.0)
+            _h1_alert(
+                f"거래 진입 [M30] {instr} {side_ko}",
+                f"{instr} {side_ko} {units:,}단위 체결 {_fp:.{prec}f}\n"
+                f"손절 {_sl:.{prec}f} ({dist / pip:.1f}pip) · 익절 없음 · "
+                f"이 거래 최대손실 약 ${_risk:,.0f}\n"
+                + (f"※ 증거금이 모자라 정상의 {100 * _fitsc:.0f}% 크기로 들어갔다\n"
+                   if _fitsc < 0.999 else "")
+                + f"진입 {now:%m-%d %H:%M} ET → 시간청산 예정 {_ex:%m-%d %H:%M} ET "
+                f"({cfg['maxbars'] / 2:g}시간)\n\n"
+                f"M30 은 30분봉 돈치안 {cfg['don']}봉 돌파를 사는 추세추종이다.\n"
+                "손절은 OANDA 에 직접 걸려 있어 24시간 작동한다. 손댈 필요 없다.",
+                key=f"m3enter-{key}", every=60)
+        except Exception as _e:
+            _m3_log(f"진입 알림 실패: {str(_e)[:60]}")
         return "체결"
     _m3_log(f"❌ {instr} {side_ko} 주문 실패 {code}: {str(j)[:100]}")
+    try:                                                # [2026-11-30] 거절 즉시 알림
+        _why = (((j or {}).get("orderCancelTransaction") or {}).get("reason")
+                or (j or {}).get("errorMessage") or str(j)[:120])
+        _h1_alert(f"⛔ 주문 거절 [M30] {instr} {side_ko}",
+                  f"{instr} {side_ko} {units:,}단위 주문이 거절됐다. 이 신호는 놓쳤다.\n\n"
+                  f"응답 코드: {code}\n사유: {_why}\n"
+                  f"손절 {dist / pip:.1f}pip · 거래당 위험 ${cfg['risk']:,.0f}\n\n"
+                  "INSUFFICIENT_MARGIN → 증거금 부족 (자동축소가 켜져 있으면 줄여서 들어간다)\n"
+                  "MARKET_HALTED → 장이 닫혀 있음 (다음 신호를 기다리면 된다)",
+                  key=f"m3rej-{code}-{str(j)[:40]}", every=1800)
+    except Exception:
+        pass
     return "주문 실패"
 
 
@@ -16628,6 +16704,10 @@ def _m3_tick(now):
             _m3_time_exit(cfg, trades)
         except Exception as e:
             _m3_log(f"시간청산 예외: {str(e)[:80]}")
+        try:                                            # [2026-11-30] 청산 즉시 알림
+            _m3_exit_watch(cfg)
+        except Exception as e:
+            _m3_log(f"청산 감시 예외: {str(e)[:60]}")
         if sig_rows:
             _M3_STATE["sig"] = (_M3_STATE["sig"] + sig_rows)[-200:]
         # [2026-11-30] 돌파가 없어도 전면 갱신한다. 덧붙이기만 하면 배포 직후 탭이
@@ -16647,6 +16727,36 @@ def _m3_tick(now):
         _m3_log(f"tick 예외: {str(e)[:150]}")
     finally:
         _M3_LOCK.release()
+
+
+def _m3_exit_watch(cfg):
+    """[2026-11-30] 닫힌 M30 거래를 **매 틱** 찾아서 바로 알린다 (시트 기록은 따로).
+
+    왜: _m3_sync_live 는 하루 한 번이라 손절이 나도 다음 날에야 알 수 있었다."""
+    try:
+        if not cfg.get("account") or not _M3_STATE.get("ord"):
+            return
+        done = _M3_STATE.setdefault("alerted", set())
+        for key, o in list(_M3_STATE["ord"].items()):
+            tid = str(o.get("거래ID") or "")
+            if not tid or key in done:
+                continue
+            code, j = _h1_api("GET", f"/v3/accounts/{cfg['account']}/trades/{tid}")
+            t = (j or {}).get("trade") or {}
+            if code != 200 or t.get("state") != "CLOSED":
+                continue
+            done.add(key)
+            u = float(t.get("initialUnits") or 0)
+            ot = _h1_pd.Timestamp(t["openTime"]).tz_convert(_H1_NY)
+            ct = (_h1_pd.Timestamp(t["closeTime"]).tz_convert(_H1_NY)
+                  if t.get("closeTime") else None)
+            _h1_exit_alert("M30", t.get("instrument"), "매수" if u > 0 else "매도",
+                           abs(u), float(t.get("price") or 0),
+                           float(t.get("averageClosePrice") or 0),
+                           float(t.get("realizedPL") or 0),
+                           float(t.get("financing") or 0), ot, ct)
+    except Exception as e:
+        _m3_log(f"청산 감시 실패: {str(e)[:60]}")
 
 
 def _m3_sync_live(cfg):
