@@ -16207,6 +16207,17 @@ def _m3_cfg():
         #      그래도 쓰기로 한 건 사람 판단이다. 끄려면 두 값을 0 으로.
         "pre_fomc": float(g("M30_PRE_FOMC", "24") or 0),
         "pre_boj": float(g("M30_PRE_BOJ", "24") or 0),
+        # [2026-12-02] 발표 **후** 금지. H24 는 처음부터 FOMC 후 24시간을 막았고
+        #   그 규칙이 유지되는 게 맞을 확률이 99.9% 로 검증돼 있다. M30 에는 없었다.
+        #   실측(M30 1,139건): FOMC 후 24h 평균R −0.159(−$556) · 후 48h −0.218(−$1,436)
+        #   vs 평시 +0.208(+$21,567). **M30 이 유일하게 지는 구간이 FOMC 직후다.**
+        #   48시간으로 막으면 66건이 빠지고 8년 손익 +20,922 → +22,358 (+$1,436).
+        #   짝지은 부트스트랩 84.1%/83.9%/67.3% 로 채택 기준(95%)에는 못 미치지만
+        #   ⓐ 부호가 일관되고 ⓑ H24 의 같은 규칙이 검증돼 있고
+        #   ⓒ 분석가들이 개입 시점으로 지목한 구간이라 사람 판단으로 켠다.
+        "post_fomc": float(g("M30_POST_FOMC", "48") or 0),
+        # BOJ 후는 **막으면 손해**다 (후 24h 평균R +0.315, +$1,197). 기본 끔.
+        "post_boj": float(g("M30_POST_BOJ", "0") or 0),
         "sheet": on("M30_SHEET", "on"),
         "stop_nav": float(g("H24_STOP_NAV", "0") or 0),   # 중단선은 H24 와 공유 (계좌가 하나다)
         # [2026-11-29 버그수정] H24 와 **같은 변수**를 읽는다. 처음에 OANDA_ACCOUNT_ID 를
@@ -16261,23 +16272,74 @@ def _m3_evt_times(cfg=None):
         return [], []
 
 
+def _m3_evt_win(cfg):
+    """금지 구간 목록 → [(시작, 끝, 이름, 발표시각, 문구)]. 전·후 둘 다."""
+    f, b = _m3_evt_times()
+    td = _h1_pd.Timedelta
+    out = []
+    for nm, evs in (("FOMC", f), ("BOJ", b)):
+        pre = float(cfg.get(f"pre_{nm.lower()}") or 0)
+        post = float(cfg.get(f"post_{nm.lower()}") or 0)
+        for e in evs:
+            if pre > 0:
+                out.append((e - td(hours=pre), e, nm, e,
+                            f"{nm} 직전 금지 ({e:%m-%d %H:%M} ET 발표, {pre:g}시간 전부터)"))
+            if post > 0:
+                out.append((e, e + td(hours=post), nm, e,
+                            f"{nm} 직후 금지 ({e:%m-%d %H:%M} ET 발표, {post:g}시간 동안)"))
+    return sorted(out)
+
+
 def _m3_evt_block(t, cfg):
-    """t(봉 닫힌 시각)가 발표 직전 금지 구간인가. 사유 문자열 또는 None."""
+    """t(봉 닫힌 시각)가 발표 전·후 금지 구간인가. 사유 문자열 또는 None."""
     try:
-        pf, pb = float(cfg.get("pre_fomc") or 0), float(cfg.get("pre_boj") or 0)
-        if pf <= 0 and pb <= 0:
+        if not any(float(cfg.get(k) or 0) > 0 for k in
+                   ("pre_fomc", "pre_boj", "post_fomc", "post_boj")):
             return None
-        f, b = _m3_evt_times()
         t = _h1_pd.Timestamp(t)
-        for e in (f if pf > 0 else []):
-            if e - _h1_pd.Timedelta(hours=pf) < t <= e:
-                return f"FOMC 직전 금지 ({e:%m-%d %H:%M} ET 발표, {pf:g}시간 전부터)"
-        for e in (b if pb > 0 else []):
-            if e - _h1_pd.Timedelta(hours=pb) < t <= e:
-                return f"BOJ 직전 금지 ({e:%m-%d %H:%M} ET 발표, {pb:g}시간 전부터)"
+        for st_, en, _nm, _e, why in _m3_evt_win(cfg):
+            if st_ < t <= en:
+                return why
         return None
     except Exception:
         return None
+
+
+def _m3_arm_init(instr, df, up, dn, i):
+    """재시작 후 재무장 상태를 과거 봉으로 복원한다.
+
+    직전 **체결된** 주문 이후로 종가가 중앙선을 지났으면 무장, 아니면 잠금.
+    주문 기록이 없으면 양쪽 다 무장 (처음 도는 쌍)."""
+    try:
+        od = [v for v in (_M3_STATE.get("ord") or {}).values()
+              if v.get("통화") == instr and str(v.get("결과") or "").startswith("체결")]
+        if not od:
+            return {"L": True, "S": True}
+        last = max(od, key=lambda v: str(v.get("주문시각") or ""))
+        t0 = _h1_pd.Timestamp(str(last.get("주문시각")), tz=_H1_NY)
+        side = str(last.get("방향") or "")
+        out = {"L": True, "S": True}
+        if side not in ("매수", "매도"):
+            return out
+        key = "L" if side == "매수" else "S"
+        out[key] = False                                   # 일단 잠그고
+        c = df["c"].values.astype(float)
+        idx = df.index
+        j0 = idx.searchsorted(t0, side="right")
+        for j in range(max(j0, 1), min(i + 1, len(c))):
+            if _h1_np.isnan(up[j]) or _h1_np.isnan(dn[j]):
+                continue
+            m = (up[j] + dn[j]) / 2
+            if (key == "L" and c[j] <= m) or (key == "S" and c[j] >= m):
+                out[key] = True                            # 중앙선을 지났다 → 무장
+                break
+        _m3_log(f"{instr} 재무장 복원: 매수 {'무장' if out['L'] else '잠금'} · "
+                f"매도 {'무장' if out['S'] else '잠금'} "
+                f"(직전 체결 {t0:%m-%d %H:%M} {side})")
+        return out
+    except Exception as e:
+        _m3_log(f"재무장 복원 실패 — 양쪽 무장으로 둔다: {str(e)[:60]}")
+        return {"L": True, "S": True}
 
 
 def _m3_signal(instr, df, dc, cfg, cdir):
@@ -16301,7 +16363,12 @@ def _m3_signal(instr, df, dc, cfg, cdir):
     mid = (up[i] + dn[i]) / 2
     vm = _h1_pd.Series(v).ewm(span=20, adjust=False).mean().values
     # 재진입 잠금: 가격이 중앙선을 지나면 다시 무장
-    a = _M3_STATE["armed"].setdefault(instr, {"L": True, "S": True})
+    # [2026-12-02] 재시작 직후에는 기억이 비어 있다. 그냥 True 로 두면
+    #   '직전 체결 이후 중앙선을 안 지났는데도' 다시 사버린다 — 재배포 한 번에
+    #   추세 꼭대기에서 재진입하는 사고가 난다. 그래서 과거 봉으로 복원한다.
+    if instr not in _M3_STATE["armed"]:
+        _M3_STATE["armed"][instr] = _m3_arm_init(instr, df, up, dn, i)
+    a = _M3_STATE["armed"][instr]
     if c[i] <= mid: a["L"] = True
     if c[i] >= mid: a["S"] = True
     sd = 0
@@ -16933,22 +17000,36 @@ def _m3_sync_live(cfg):
 
 
 def _m3_next_evt(cfg):
-    """다음 발표와 금지가 시작되는 시각 — 메일·상태창용 한 줄."""
+    """지금 금지 중인가 / 다음 금지 구간은 언제인가 — 메일·상태창용 한 줄."""
     now = _h1_dt.now(_H1_NY)
-    f, b = _m3_evt_times()
+    wins = _m3_evt_win(cfg)
+    cur = [w for w in wins if w[0] < now <= w[1]]
+    if cur:
+        st_, en, nm, e, _why = cur[0]
+        kind = "직전" if en <= e else "직후"
+        # [2026-12-02] 직전 구간이 끝나는 순간 직후 구간이 바로 시작된다.
+        #   그걸 '해제' 라고 쓰면 거짓말이 되므로, 붙어 있는 구간을 이어 붙인다.
+        for _ in range(4):
+            nextw = [w for w in wins if w[0] == en]
+            if not nextw:
+                break
+            en = nextw[0][1]
+        return (f"지금 금지 중 — {nm} {kind} ({e:%m-%d %H:%M} ET 발표), "
+                f"{(en - now).total_seconds() / 3600:.1f}시간 뒤 해제")
+    nxt = [w for w in wins if w[0] > now]
+    if not nxt:
+        return "예정 없음"
     out = []
-    for nm, evs, hrs in (("FOMC", f, float(cfg.get("pre_fomc") or 0)),
-                         ("BOJ", b, float(cfg.get("pre_boj") or 0))):
-        nxt = [e for e in evs if e >= now]
-        if not nxt or hrs <= 0:
+    seen = set()
+    for st_, en, nm, e, _why in nxt:
+        k = (nm, "직전" if en <= e else "직후")
+        if k in seen:
             continue
-        e = nxt[0]; st_ = e - _h1_pd.Timedelta(hours=hrs)
-        if now >= st_:
-            out.append(f"{nm} {e:%m-%d %H:%M} ET — 지금 금지 중 "
-                       f"(발표까지 {(e - now).total_seconds() / 3600:.1f}시간)")
-        else:
-            out.append(f"{nm} {e:%m-%d %H:%M} ET (금지 시작 {st_:%m-%d %H:%M} ET, "
-                       f"{(st_ - now).total_seconds() / 3600:.0f}시간 뒤)")
+        seen.add(k)
+        out.append(f"{nm} {k[1]} {st_:%m-%d %H:%M}~{en:%m-%d %H:%M} ET "
+                   f"({(st_ - now).total_seconds() / 3600:.0f}시간 뒤)")
+        if len(out) >= 3:
+            break
     return " · ".join(out)
 
 
@@ -16960,9 +17041,12 @@ def _m3_mail_lines():
              f"거래당 ${cfg['risk']:,.0f} · 돈치안 {cfg['don']} · 손절 {cfg['slm']:g}ATR · "
              f"보유 {cfg['maxbars']}봉({cfg['maxbars'] / 2:g}시간) · 거리≥{cfg['farmin']:g} · "
              f"{'·'.join(cfg['pairs'])}"]
-        if cfg.get("pre_fomc") or cfg.get("pre_boj"):
-            L.append(f"  발표 직전 금지: FOMC {cfg['pre_fomc']:g}시간 전 · "
-                     f"BOJ {cfg['pre_boj']:g}시간 전")
+        if any(cfg.get(k) for k in ("pre_fomc", "pre_boj", "post_fomc", "post_boj")):
+            L.append(f"  발표 금지: FOMC {float(cfg.get('pre_fomc') or 0):g}시간 전 ~ "
+                     f"{float(cfg.get('post_fomc') or 0):g}시간 후 · "
+                     f"BOJ {float(cfg.get('pre_boj') or 0):g}시간 전"
+                     + (f" ~ {float(cfg.get('post_boj') or 0):g}시간 후"
+                        if cfg.get("post_boj") else ""))
             try:
                 _nx = _m3_next_evt(cfg)
                 if _nx:
@@ -17647,7 +17731,7 @@ def _m3_html():
              f'{_h1_esc(" · ".join(cf["pairs"]))}<br>'
              f'H24 와 <b>별개 경로</b>로 돈다 — 한쪽이 멈춰도 다른 쪽은 계속 간다.</div>']
         # [2026-12-01] 발표 직전 금지 — 지금 금지 중인지 한눈에
-        if cf.get("pre_fomc") or cf.get("pre_boj"):
+        if any(cf.get(k) for k in ("pre_fomc", "pre_boj", "post_fomc", "post_boj")):
             try:
                 _nxt = _m3_next_evt(cf) or "예정 없음"
             except Exception:
@@ -17658,14 +17742,19 @@ def _m3_html():
             o.append(f'<div style="background:{_bg};border:1px solid {_bd};border-radius:8px;'
                      f'padding:9px 11px;margin:0 0 12px;font:12px/1.6 system-ui,sans-serif;'
                      f'color:{_H1_C["ink"]};">'
-                     f'<b>발표 직전에는 새로 안 들어간다</b> — '
-                     f'FOMC {cf["pre_fomc"]:g}시간 전 · 일본은행 {cf["pre_boj"]:g}시간 전<br>'
+                     f'<b>발표 전후에는 새로 안 들어간다</b> — '
+                     f'FOMC {float(cf.get("pre_fomc") or 0):g}시간 전 ~ '
+                     f'{float(cf.get("post_fomc") or 0):g}시간 후 · '
+                     f'일본은행 {float(cf.get("pre_boj") or 0):g}시간 전'
+                     + (f' ~ {float(cf.get("post_boj") or 0):g}시간 후'
+                        if cf.get("post_boj") else '')
+                     + '<br>'
                      f'<span style="color:{_H1_C["sub"]};">'
                      f'{_h1_esc(_nxt)}</span><br>'
                      f'<span style="color:{_H1_C["sub"]};">'
-                     f'발표 때는 가격이 몇 초에 수십 핍씩 튄다. 손절은 걸려 있지만 '
-                     f'그 가격에 못 막히고 더 아래에서 막힐 수 있다 — 그래서 '
-                     f'발표 전에는 새 거래를 아예 안 만든다. '
+                     f'발표 때는 가격이 몇 초에 수십 핍씩 튄다. 발표 <b>직후</b>는 '
+                     f'실측상 M30 이 유일하게 지는 구간이다 (FOMC 후 48시간 평균 '
+                     f'−0.22R vs 평시 +0.21R). 그래서 전후로 새 거래를 안 만든다. '
                      f'<b>이미 들고 있는 거래는 그대로 간다</b> (손절은 계속 작동).'
                      f'</span></div>')
         # ① 문 상태
@@ -18178,9 +18267,16 @@ def h24_status_endpoint(run: int = 0):
                        "거래당위험$": c["risk"], "돈치안": c["don"],
                        "손절ATR": c["slm"], "보유봉": f"{c['maxbars']}봉 ({c['maxbars'] / 2:g}시간)",
                        "추세확립거리하한": c["farmin"], "통화쌍": list(c["pairs"]),
-                       "발표직전금지": (f"FOMC {c['pre_fomc']:g}시간 전 · BOJ {c['pre_boj']:g}시간 전"
-                                  if (c.get("pre_fomc") or c.get("pre_boj")) else "끔"),
+                       "발표금지": (f"FOMC {c['pre_fomc']:g}시간 전 ~ {c['post_fomc']:g}시간 후 · "
+                                f"BOJ {c['pre_boj']:g}시간 전"
+                                + (f" ~ {c['post_boj']:g}시간 후" if c.get("post_boj") else " (후는 끔)")
+                                if any(c.get(k) for k in ("pre_fomc", "pre_boj",
+                                                          "post_fomc", "post_boj")) else "끔"),
                        "다음발표금지": (_m3_next_evt(c) or "예정 없음"),
+                       # [2026-12-02] 왜 신호가 안 나는지 눈으로 보이게
+                       "재무장": {k: ("매수 무장" if v.get("L") else "매수 잠금(중앙선 대기)")
+                                 + " · " + ("매도 무장" if v.get("S") else "매도 잠금(중앙선 대기)")
+                                 for k, v in (_M3_STATE.get("armed") or {}).items()} or "아직 없음",
                        "필터": ("일봉200EMA " + ("켬" if c["use_ema"] else "끔")
                               + " · 금리방향 " + ("켬" if c["use_carry"] else "끔")
                               + " · " + (f"거래량>EMA20×{c['volk']:g}" if c["use_vol"] else "거래량 끔")),
