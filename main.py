@@ -16601,6 +16601,29 @@ def _m3_find_ord(instr, key, bart):
     return None
 
 
+def _m3_real_exits(instr):
+    """[2026-12-02] 'M30_실주문' 에서 이 쌍의 (진입시각, 청산시각) 목록.
+
+    왜: 시트 되짚기가 보유 구간을 **그림자 거래의 모의 보유시간**으로 잡는 바람에,
+    손으로 일찍 청산해도 42시간 내내 '보유 중' 으로 찍혔다. 실제 청산시각이 있으면
+    그걸 쓴다."""
+    out = []
+    try:
+        for r in (_h1_rows(_M3_TAB_LIVE, _M3_HEAD_LIVE) or []):
+            if str(r.get("통화")) != instr:
+                continue
+            try:
+                a = _h1_pd.Timestamp(str(r.get("진입시각")), tz=_H1_NY)
+                b = _h1_pd.Timestamp(str(r.get("청산시각")), tz=_H1_NY)
+            except Exception:
+                continue
+            if b > a:
+                out.append((a, b))
+    except Exception as e:
+        _m3_log(f"실청산 조회 실패: {str(e)[:60]}")
+    return sorted(out)
+
+
 def _m3_scan_hist(instr, df, dc, cfg, cdir, start):
     """[2026-11-30] 지난 캔들을 되짚어 **돌파가 났던 봉을 전부** 찾아 기록용 행으로 만든다.
 
@@ -16670,7 +16693,16 @@ def _m3_scan_hist(instr, df, dc, cfg, cdir, start):
     #   '통과' 로 적혀서 시트가 사실과 어긋난다.
     #   주의: 여기서는 **M30 자기 포지션만** 안다. 실전에서는 H24 가 그 쌍을
     #   들고 있어도 막히므로, 실제 결과는 주문탭(_M3_STATE["ord"])을 우선한다.
+    def bar_t(j):
+        return _h1_pd.Timestamp(idx[j]) + _h1_pd.Timedelta(minutes=30)
+
     hold_until = -1
+    # [2026-12-02] 실제 청산시각 (손으로 일찍 끊은 경우를 반영)
+    rex = _m3_real_exits(instr)
+    # [2026-12-02] **실전과 같은** 재무장 상태를 따로 센다.
+    #   위의 armL/armS 는 '풀기만' 하므로 돌파를 전부 보여주는 용도다 (관찰용).
+    #   실전은 체결하면 잠기므로, 잠긴 구간을 '재무장 대기' 로 표시하려면 따로 필요하다.
+    liveL = liveS = True
     for i in range(need, n):
         if not _h1_np.isfinite(A[i]) or A[i] <= 0:
             continue
@@ -16679,6 +16711,8 @@ def _m3_scan_hist(instr, df, dc, cfg, cdir, start):
         mid = (up[i] + dn[i]) / 2
         if c[i] <= mid: armL = True
         if c[i] >= mid: armS = True
+        if c[i] <= mid: liveL = True
+        if c[i] >= mid: liveS = True
         sd = 0
         if c[i] > up[i] and armL: sd = 1
         elif c[i] < dn[i] and armS: sd = -1
@@ -16718,9 +16752,24 @@ def _m3_scan_hist(instr, df, dc, cfg, cdir, start):
         key = f"{_M3_KEYP}{instr}-{bart:%Y%m%d%H%M}"
         sh = shadow(i, sd)
         held = i <= hold_until                      # 이 봉에 이미 거래를 들고 있었나
+        # [2026-12-02] 실제로 청산된 거래라면 **실제 청산시각**이 우선이다.
+        #   모의 보유시간으로만 세면, 손으로 일찍 끊어도 42시간 내내 '보유 중' 이 된다.
+        if held:
+            for a_, b_ in rex:
+                if a_ <= bar_t(i) and b_ <= bar_t(i):
+                    held = False                    # 그 거래는 이미 닫혔다
+                    hold_until = -1
+                    break
+        # [2026-12-02] 분류에는 **이 봉에 들어오기 전**의 재무장 상태를 쓴다.
+        #   진입 봉 자신이 '재무장 대기' 로 찍히면 안 된다.
+        arm_ok = liveL if sd == 1 else liveS
         if not why and not held:                    # 필터 통과 + 자리 비어 있음 → 진입
             hold_until = i + (int(round(sh["보유h"] * 2)) if sh.get("보유h") is not None
                               else int(cfg["maxbars"]))
+            if sd == 1:
+                liveL = False
+            else:
+                liveS = False
         # 실제로 주문이 나간 봉이면 그 결과를 그대로 쓴다 (주문탭과 어긋나지 않게)
         od = _m3_find_ord(instr, key, bart)
         if od:
@@ -16732,6 +16781,12 @@ def _m3_scan_hist(instr, df, dc, cfg, cdir, start):
         elif held:
             res = "⛔ 보유 중 (쌍 중복)"
             whytxt = "직전 거래 보유 중 — OANDA 가 같은 쌍 중복을 막는다"
+        elif not arm_ok:
+            # [2026-12-02] 실전에서는 재무장이 안 돼 신호 자체가 안 난다.
+            #   그 구간을 '보유 중' 으로 적으면 거짓말이 된다 — 따로 표시한다.
+            res = "⛔ 재무장 대기"
+            whytxt = (f"직전 거래 뒤 종가가 중앙선({mid:.3f})을 아직 안 지났다 — "
+                      f"실전에서는 이 돌파가 신호로 잡히지 않는다")
         else:
             res = "통과 (주문 전 구간)"
             whytxt = "통과"
