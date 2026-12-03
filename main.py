@@ -16150,8 +16150,12 @@ _M3_HEAD_LIVE = ["키", "통화", "방향", "진입시각", "수량", "체결가
 # [2026-11-30] 손익·청산방식 추가 — H24_신호 와 같은 '그림자 거래' 다.
 #   막힌 신호도 "안 막혔으면 어떻게 됐을까" 를 같은 규칙(2.0ATR 손절 · 84봉 시간청산)으로
 #   끝까지 돌려서 적는다. 그래야 필터가 돈을 아꼈는지 까먹었는지 나중에 셀 수 있다.
+# [2026-12-02] 마스터 탭으로 승격 — H24_신호 처럼 실제 체결 결과를 같이 적고,
+#   거기에 **재량차이$** 를 더한다. 손으로 TP·손절을 만진 것이 규칙대로 뒀을 때보다
+#   나았는지를 거래마다 자동으로 남긴다 (+ 면 손댄 쪽이 나았다).
 _M3_HEAD_SIG = ["키", "시각ET", "통화", "방향", "결과", "차단사유",
                 "R(규칙)", "손익$(규칙·기본위험)", "청산방식", "보유h", "겹침",
+                "실체결가", "실수량", "실청산가", "실보유h", "실현손익$", "재량차이$",
                 "돈치안상단", "돈치안하단", "중앙선", "종가", "ATR14pip",
                 "거래량비", "200EMA거리", "일봉추세", "금리방향", "기록시각"]
 _M3_LOCK = _h1_threading.Lock()
@@ -16561,17 +16565,36 @@ def _m3_time_exit(cfg, trades):
 
 def _m3_sig_rows(cfg, rows):
     now = _h1_dt.now(_H1_NY)
+    # [2026-12-02] 실제 체결 결과를 키로 붙인다 (쌍마다 한 번만 읽는다)
+    real = {}
+    for p in {r["통화"] for r in rows}:
+        try:
+            real.update(_m3_real_by_key(p))
+        except Exception:
+            pass
     out = []
     for r in rows:
         sh = r.get("sh") or {}
         R = sh.get("R")
+        rr = real.get(r["키"]) or {}
+        rule_usd = (None if R is None else round(float(R) * cfg["risk"], 2))
+        try:
+            got = float(rr.get("합계$")) if rr.get("합계$") not in ("", None) else None
+        except Exception:
+            got = None
+        # 재량차이 = 실제 − 규칙. + 면 손댄 쪽이 나았다는 뜻.
+        #   ※ 증거금 자동축소로 크기가 줄었으면 규칙(기본위험) 과 단순 비교는 안 된다.
+        gap = (round(got - rule_usd, 2)
+               if (got is not None and rule_usd is not None) else "")
         out.append([
             r["키"], r["시각"], r["통화"], r["방향"], r["결과"], r["사유"],
             ("" if R is None else round(float(R), 3)),
-            ("" if R is None else round(float(R) * cfg["risk"], 2)),
+            ("" if rule_usd is None else rule_usd),
             sh.get("청산", "진행 중"),
             ("" if sh.get("보유h") is None else sh["보유h"]),
             r.get("겹침", ""),
+            rr.get("체결가", ""), rr.get("수량", ""), rr.get("청산가", ""),
+            rr.get("보유h", ""), ("" if got is None else got), gap,
             round(r["i"]["상단"], 5), round(r["i"]["하단"], 5), round(r["i"]["중앙"], 5),
             round(r["i"]["종가"], 5), round(r["i"]["atr"] / _H1_PAIRS[r["통화"]][0], 1),
             r["i"]["거래량비"], r["i"].get("거리", ""), r["i"]["일봉추세"], r["i"]["금리방향"],
@@ -16599,6 +16622,47 @@ def _m3_find_ord(instr, key, bart):
         if 0 <= (t - bart).total_seconds() <= 300:
             return r
     return None
+
+
+def _m3_real_by_key(instr):
+    """[2026-12-02] 키 → 실제 체결 정보. 'M30_주문'(체결가·수량) 과
+    'M30_실주문'(실현손익·청산) 을 합친다. H24 의 _h1_real_by_key 와 같은 역할."""
+    out = {}
+    try:
+        for r in (_h1_rows(_M3_TAB_ORD, _M3_HEAD_ORD) or []):
+            if str(r.get("통화")) != instr:
+                continue
+            if not str(r.get("결과") or "").startswith("체결"):
+                continue
+            k = str(r.get("키") or "")
+            if not k:
+                continue
+            d = out.setdefault(k, {})
+            d["체결가"] = r.get("체결가")
+            d["수량"] = r.get("수량")
+            d["진입시각"] = r.get("주문시각")
+    except Exception as e:
+        _m3_log(f"주문탭 조회 실패: {str(e)[:60]}")
+    try:
+        for r in (_h1_rows(_M3_TAB_LIVE, _M3_HEAD_LIVE) or []):
+            if str(r.get("통화")) != instr:
+                continue
+            k = str(r.get("키") or "")
+            if not k:
+                continue
+            d = out.setdefault(k, {})
+            d["청산가"] = r.get("청산가")
+            d["청산시각"] = r.get("청산시각")
+            d["합계$"] = r.get("합계$")
+            try:
+                a = _h1_pd.Timestamp(str(r.get("진입시각")), tz=_H1_NY)
+                b = _h1_pd.Timestamp(str(r.get("청산시각")), tz=_H1_NY)
+                d["보유h"] = round((b - a).total_seconds() / 3600, 1)
+            except Exception:
+                pass
+    except Exception as e:
+        _m3_log(f"실주문탭 조회 실패: {str(e)[:60]}")
+    return out
 
 
 def _m3_real_exits(instr):
@@ -16825,6 +16889,15 @@ def _m3_sig_sheet(cfg):
         rows.sort(key=lambda r: r["시각"])
         _M3_STATE["hist"] = rows[-400:]
         srows = _m3_sig_rows(cfg, rows)
+        # [2026-12-02] 재량차이 누계 — '손으로 만진 게 규칙보다 나았나' 를 센다.
+        try:
+            gi = _M3_HEAD_SIG.index("재량차이$")
+            g = [float(r[gi]) for r in srows if r[gi] not in ("", None)]
+            _M3_STATE["재량"] = {"건수": len(g), "누계$": round(sum(g), 2),
+                               "이긴횟수": sum(1 for x in g if x > 0),
+                               "건당$": round(sum(g) / len(g), 2) if g else 0.0}
+        except Exception:
+            pass
         if srows and _h1_rewrite(_M3_TAB_SIG, _M3_HEAD_SIG, srows):
             _m3_log(f"신호 기록 {len(srows)}행 갱신 (최근 {days:g}일)")
             try:
@@ -18328,6 +18401,11 @@ def h24_status_endpoint(run: int = 0):
                                 if any(c.get(k) for k in ("pre_fomc", "pre_boj",
                                                           "post_fomc", "post_boj")) else "끔"),
                        "다음발표금지": (_m3_next_evt(c) or "예정 없음"),
+                       # [2026-12-02] 손으로 만진 게 규칙보다 나았나 (M30_신호 탭 집계)
+                       "재량_vs_규칙": (
+                           (lambda d: {**d, "읽는법": "+ 면 손댄 쪽이 규칙보다 나았다. "
+                                                  "표본 20~30건은 돼야 의미가 있다"})
+                           (_M3_STATE["재량"]) if _M3_STATE.get("재량") else "아직 없음"),
                        # [2026-12-02] 왜 신호가 안 나는지 눈으로 보이게
                        "재무장": {k: ("매수 무장" if v.get("L") else "매수 잠금(중앙선 대기)")
                                  + " · " + ("매도 무장" if v.get("S") else "매도 잠금(중앙선 대기)")
