@@ -15803,21 +15803,24 @@ def _h1_email_body(today, cfg):
         L += [f"■ 변동성 하한: ATR14 가 스프레드의 {cfg['atrmin']:g}배 미만이면 진입 안 함", ""]
     if cfg["postf"]:
         L += [f"■ FOMC 발표 직후 {cfg['postf']:g}시간은 진입하지 않음 (발표 전 24시간은 위험 2배 그대로)", ""]
-    try:                                                          # [2026-11-29] M30 구역
-        L = (_h1_timeout(lambda: _h1_plain_lines(cfg), 25, [], "쉽게보기") or []) + L
-        L += _h1_timeout(_h1_fit_lines, 20, [], "증거금요약") or []     # [2026-11-30]
-        L += _h1_timeout(_m3_mail_lines, 25, ["■ M30-DON: 시간초과", ""], "M30메일") or []
+    # [2026-12-03] 전체 보고서는 **위 카드에 없는 것만** 적는다.
+    #   쉽게보기 · 증거금 · M30/엔추세 · 200EMA 표는 전부 위에 카드로 나가므로 뺐다.
+    #   대신 카드에 없는 '다음 거래는 언제' 를 앞에 둔다.
+    try:
+        L = (_h1_timeout(lambda: _h1_next_lines(cfg), 25, [], "다음거래") or []) + L
     except Exception as _e:
-        L += [f"■ M30-DON: 실패 ({str(_e)[:60]}) — H24 에는 영향 없음", ""]
+        L = [f"■ 다음 거래 전망 실패 ({str(_e)[:50]})", ""] + L
     _dead = _h1_deadlock(cfg)                                     # [2026-11-28]
     if _dead:
-        L.append(f"■ ⛔ 거래가 원천 봉쇄된 통화쌍 {len(_dead)}개 — 금리 방향과 일봉 추세가 서로 반대다")
-        for k, v in _dead.items():
-            L.append(f"  {k}: 금리는 {v['금리']}만 허용, 추세는 {v['추세']}만 허용 → 어떤 신호도 못 지나간다")
+        L.append(f"■ ⛔ 원천 봉쇄 {len(_dead)}개 ({', '.join(_dead)}) — "
+                 f"금리 방향과 일봉 추세가 반대라 어떤 신호도 못 지나간다")
         L.append("  추세가 뒤집히거나 금리차 부호가 바뀌어야 풀린다. 고장이 아니라 설계대로다")
-        L.append(f"  (과거 교착 구간의 경계 거래 성적은 −0.7~−1.1R 로 나빴다. 막는 게 맞다)")
+        L.append("  (과거 교착 구간의 경계 거래 성적은 −0.7~−1.1R 로 나빴다. 막는 게 맞다)")
         L.append("")
-    if _H1_STATE.get("trend"):
+    # [2026-12-03] 200EMA 표는 위 카드에 그대로 나간다 — 텍스트 중복을 뺀다.
+    #   H24_EMA_TEXT=on 으로 되살릴 수 있다.
+    if _H1_STATE.get("trend") and str(
+            _h1_os.environ.get("H24_EMA_TEXT", "off")).lower() in ("on", "1", "true"):
         tr = _H1_STATE["trend"]
         L.append("■ 일봉 200EMA 상태 — 방향 · 거리 · 전환 예상")
         L.append("  (EMA 위 = 상승 → 매수만 통과 / EMA 아래 = 하락 → 매도만 통과)")
@@ -16056,7 +16059,8 @@ def _h1_email_html(today, cfg, body, s):
         f'누적 {tot:+,.0f}$</div>'
         f'<div style="font:13px system-ui,sans-serif;color:{_H1_C["sub"]};margin:2px 0 0;">'
         f'{s.get("거래", 0)}건 · 거래당 위험 ${cfg["risk"]:,.0f}</div>'
-        f'{_h1_plain_safe(cfg)}{_h1_sig_html(cfg)}{_h1_ema_html(cfg)}{_m3_mail_safe()}'
+        f'{_h1_plain_safe(cfg)}{_h1_next_safe(cfg)}'
+        f'{_h1_sig_html(cfg)}{_h1_ema_html(cfg)}{_m3_mail_safe()}'
         f'<h3 style="font:600 15px/1.4 system-ui,sans-serif;color:{_H1_C["ink"]};margin:24px 0 6px;">'
         f'전체 보고서</h3>'
         f'<pre style="font:12px/1.5 ui-monospace,Menlo,Consolas,monospace;color:{_H1_C["ink"]};'
@@ -17226,6 +17230,7 @@ def _h1_regime():
           기대치를 맞추는 용도다."""
     try:
         eff, far, atr = [], [], []
+        per = {}                                            # [2026-12-03] 쌍별 결과
         for p in _H1_PAIRS:
             df = _H1_CACHE.get(p)
             if df is None or len(df) < 260:
@@ -17243,6 +17248,13 @@ def _h1_regime():
             t = (_H1_STATE.get("trend") or {}).get(p) or {}
             if t.get("dist") is not None:
                 far.append(float(t["dist"]))
+            e1 = eff[-1]
+            per[p] = {"eff": e1, "atr": atr[-1],
+                      "far": (float(t["dist"]) if t.get("dist") is not None else None),
+                      "up": t.get("up"),
+                      "lab": ("추세장" if e1 >= 0.30 else
+                              ("전환 구간" if e1 >= 0.15 else "횡보장")),
+                      "col": ("up" if e1 >= 0.30 else ("sub" if e1 >= 0.15 else "dn"))}
         if not eff:
             return None
         E = float(_h1_np.mean(eff))
@@ -17253,7 +17265,8 @@ def _h1_regime():
         else:
             lab, col, why = "횡보장", "dn", "왔다갔다만 한다 — 거래가 적고 성적도 밋밋한 게 정상이다"
         return {"eff": E, "far": float(_h1_np.mean(far)) if far else None,
-                "atr": float(_h1_np.mean(atr)), "lab": lab, "col": col, "why": why}
+                "atr": float(_h1_np.mean(atr)), "lab": lab, "col": col, "why": why,
+                "쌍": per}                                  # [2026-12-03] 쌍별
     except Exception:
         return None
 
@@ -17315,6 +17328,88 @@ def _M3_MAXB():
         return int(_m3_cfg()["maxbars"]) / 2
     except Exception:
         return 42
+
+
+def _m3_levels(cfg):
+    """[2026-12-03] 쌍별로 '지금 가격이 어디까지 와야 M30 이 들어가나'.
+
+    돈치안 48봉(24시간) 상단·하단·중앙선과 재무장 상태를 같이 준다.
+    중앙선 = 재무장 선 (한 번 들어간 방향은 여기를 지나야 다시 무장된다)."""
+    out = {}
+    try:
+        don = int(cfg.get("don") or 48)
+        for p in (cfg.get("pairs") or _M3_PAIRS):
+            df = _M3_CACHE.get(p)
+            if df is None or len(df) < don + 2:
+                continue
+            h = df["h"].values.astype(float); l = df["l"].values.astype(float)
+            c = float(df["c"].values[-1])
+            up = float(_h1_np.max(h[-don - 1:-1])); dn = float(_h1_np.min(l[-don - 1:-1]))
+            mid = (up + dn) / 2
+            pip = _H1_PAIRS[p][0]
+            a = (_M3_STATE.get("armed") or {}).get(p) or {}
+            out[p] = {"현재": c, "상단": up, "하단": dn, "중앙": mid,
+                      "상단까지": (up - c) / pip, "중앙까지": (c - mid) / pip,
+                      "매수무장": a.get("L", True), "매도무장": a.get("S", True),
+                      "prec": _H1_PAIRS[p][1]}
+    except Exception as e:
+        _m3_log(f"돈치안 수준 계산 실패: {str(e)[:60]}")
+    return out
+
+
+def _h1_next_lines(cfg):
+    """[2026-12-03] '다음 거래는 언제 들어가나' — 쌍별로 남은 조건과 가격."""
+    L = ["■ 다음 거래는 언제 들어가나 — 쌍별로 지금 뭐가 막고 있나", ""]
+    try:
+        dead = _h1_deadlock(cfg) or {}
+    except Exception:
+        dead = {}
+    tr = _H1_STATE.get("trend") or {}
+    try:
+        mc = _m3_cfg()
+        lv = _m3_levels(mc)
+    except Exception:
+        mc, lv = {}, {}
+    L.append("  [H24 — 되돌림을 산다]")
+    for p in _H1_PAIRS:
+        t = tr.get(p) or {}
+        if p in dead:
+            L.append(f"    {p:<9} ⛔ 원천봉쇄 — 금리는 {dead[p]['금리']}만, "
+                     f"추세는 {dead[p]['추세']}만 허용. 어떤 신호도 못 지나간다")
+            continue
+        side = "매수" if t.get("up") else "매도"
+        L.append(f"    {p:<9} ✅ {side} 방향만 열려 있다 — "
+                 f"남은 조건은 **RSI 다이버전스 + MACD 같은 방향** 둘뿐이다")
+    L.append("    다이버전스는 봉마다 새로 생긴다. 가격이 한 번 눌렸다 돌아서면 그때 잡힌다.")
+    L.append("")
+    L.append("  [M30 — 돌파를 산다]")
+    if not lv:
+        L.append("    (봉 캐시가 아직 없다)")
+    for p, v in lv.items():
+        pr = v["prec"]
+        if p in dead:
+            L.append(f"    {p:<9} ⛔ 원천봉쇄 — 돌파가 나도 못 들어간다")
+            continue
+        t = tr.get(p) or {}
+        buy = bool(t.get("up"))
+        armed = v["매수무장"] if buy else v["매도무장"]
+        band = v["상단"] if buy else v["하단"]
+        if not armed:
+            L.append(f"    {p:<9} ⛔ 재무장 대기 — 종가가 중앙선 "
+                     f"{v['중앙']:.{pr}f} 를 지나야 풀린다 "
+                     f"(지금 {v['현재']:.{pr}f}, {abs(v['중앙까지']):.0f}핍 "
+                     f"{'위' if v['중앙까지'] > 0 else '아래'})")
+            L.append(f"    {'':<9}    풀린 뒤엔 {'상단' if buy else '하단'} "
+                     f"{band:.{pr}f} 돌파가 필요하다")
+        else:
+            L.append(f"    {p:<9} ✅ 무장됨 — 종가가 "
+                     f"{'상단' if buy else '하단'} {band:.{pr}f} 를 "
+                     f"{'넘으면' if buy else '밑돌면'} 신호 "
+                     f"(지금 {v['현재']:.{pr}f}, {abs(v['상단까지']):.0f}핍)")
+    L.append("    거기에 거래량 > EMA20 · 추세확립 거리 ≥ "
+             f"{float(mc.get('farmin') or 3):g} 를 같이 통과해야 한다.")
+    L.append("")
+    return L
 
 
 def _h1_plain_lines(cfg):
@@ -17632,10 +17727,44 @@ def _h1_plain_html(cfg):
                 f'<div style="font:14px/1.6 system-ui,sans-serif;color:{C["ink"]};'
                 f'margin:7px 0 0;">{_h1_esc(r["why"])}</div>'
                 f'<div style="font:12px/1.5 system-ui,sans-serif;color:{C["sub"]};'
-                f'margin:4px 0 0;">추세효율 <b>{r["eff"]:.2f}</b> '
-                f'(좋은 달 평균 0.35 / 나쁜 달 0.22) · 4쌍 평균 ATR {r["atr"]:.1f}pip'
+                f'margin:4px 0 0;">4쌍 평균 추세효율 <b>{r["eff"]:.2f}</b> '
+                f'(좋은 달 평균 0.35 / 나쁜 달 0.22) · 평균 ATR {r["atr"]:.1f}pip'
                 + (f' · 200EMA 거리 {r["far"]:.1f}' if r["far"] is not None else '')
-                + '</div></div>')
+                + '</div>')
+            # [2026-12-03] 쌍별로 — 평균 하나로는 어느 쌍이 움직이는지 안 보인다
+            per = r.get("쌍") or {}
+            if per:
+                o.append(f'<table cellpadding="0" cellspacing="0" style="border-collapse:'
+                         f'collapse;margin:9px 0 0;font:12px/1.5 system-ui,sans-serif;">')
+                for p_, v_ in per.items():
+                    c_ = C.get(v_["col"], C["sub"])
+                    bg_ = (C["upl"] if v_["col"] == "up" else
+                           (C["dnl"] if v_["col"] == "dn" else C["line"]))
+                    dirtxt = ("상승 ▲ 매수만" if v_.get("up") else
+                              ("하락 ▼ 매도만" if v_.get("up") is not None else "?"))
+                    o.append(
+                        f'<tr>'
+                        f'<td style="padding:2px 10px 2px 0;color:{C["ink"]};'
+                        f'font-weight:600;">{_h1_esc(p_.replace("_", "/"))}</td>'
+                        f'<td style="padding:2px 8px 2px 0;">'
+                        f'<span style="display:inline-block;background:{bg_};color:{c_};'
+                        f'font-weight:600;padding:1px 8px;border-radius:9px;">'
+                        f'{_h1_esc(v_["lab"])}</span></td>'
+                        f'<td style="padding:2px 10px 2px 0;color:{C["sub"]};">'
+                        f'추세효율 {v_["eff"]:.2f}</td>'
+                        f'<td style="padding:2px 10px 2px 0;color:{C["sub"]};">'
+                        f'ATR {v_["atr"]:.1f}pip</td>'
+                        f'<td style="padding:2px 10px 2px 0;color:{C["sub"]};">'
+                        + (f'거리 {v_["far"]:.1f}' if v_["far"] is not None else '—')
+                        + f'</td>'
+                        f'<td style="padding:2px 0;color:{C["sub"]};">'
+                        f'{_h1_esc(dirtxt)}</td></tr>')
+                o.append('</table>'
+                         f'<div style="font:11px/1.5 system-ui,sans-serif;color:{C["sub"]};'
+                         f'margin:5px 0 0;">추세효율 = 최근 10일간 '
+                         f'(끝-시작) ÷ 움직인 거리 총합. 1 에 가까울수록 한 방향, '
+                         f'0 에 가까울수록 제자리걸음이다.</div>')
+            o.append('</div>')
         # ② 들고 있는 거래
         op = _h1_open_plain(cfg)
         o.append(f'<div style="font:600 13px system-ui,sans-serif;color:{C["sub"]};'
@@ -17972,6 +18101,43 @@ def _m3_html():
         return (f'<div style="font:12px system-ui,sans-serif;color:{_H1_C["sub"]};'
                 f'margin:20px 0 0;">M30 구역 생성 실패 ({_h1_esc(str(e)[:70])}) — '
                 f'아래 전체 보고서에는 그대로 들어 있다</div>')
+
+
+def _h1_next_html(cfg):
+    """[2026-12-03] '다음 거래는 언제 들어가나' 카드. 텍스트판과 같은 내용이다."""
+    try:
+        L = _h1_next_lines(cfg)
+    except Exception:
+        return ""
+    if not L:
+        return ""
+    C = _H1_C
+    body = []
+    for ln in L[1:]:                                   # 첫 줄은 제목이라 뺀다
+        if not ln.strip():
+            body.append('<div style="height:7px;"></div>'); continue
+        t = ln.strip()
+        if t.startswith("["):
+            body.append(f'<div style="font:700 13px system-ui,sans-serif;'
+                        f'color:{C["ink"]};margin:8px 0 3px;">{_h1_esc(t)}</div>')
+            continue
+        col = (C["up"] if t.startswith("✅") or " ✅ " in t else
+               (C["dn"] if t.startswith("⛔") or " ⛔ " in t else C["sub"]))
+        pad = 14 if ln.startswith("    " * 2) or ln.startswith("        ") else 0
+        body.append(f'<div style="font:12px/1.6 system-ui,sans-serif;color:{col};'
+                    f'margin-left:{pad}px;">{_h1_esc(t)}</div>')
+    return (f'<div style="border:1px solid {C["line"]};border-radius:10px;'
+            f'padding:13px 15px;margin:14px 0 4px;">'
+            f'<div style="font:700 15px system-ui,sans-serif;color:{C["ink"]};'
+            f'margin:0 0 6px;">다음 거래는 언제 들어가나</div>'
+            + "".join(body) + '</div>')
+
+
+def _h1_next_safe(cfg):
+    try:
+        return _h1_timeout(lambda: _h1_next_html(cfg), 25, "", "다음거래HTML") or ""
+    except Exception:
+        return ""
 
 
 def _h1_plain_safe(cfg):
