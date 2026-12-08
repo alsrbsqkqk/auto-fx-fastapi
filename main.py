@@ -14965,6 +14965,9 @@ def _h1_sig_sheet(cfg):
             if str(_h1_os.environ.get("H24_SIG_LINES", "on")).strip().lower() in ("on", "1", "true", "yes"):
                 if _h1_day_borders(_H1_TAB_SIG, _H1_HEAD_SIG, srows, datecol=1):
                     _h1_log("신호 기록 날짜 구분선 갱신")
+            # [2026-12-08] 오늘자 행 강조 규칙 (한 번만 설치 · 날짜는 시트가 TODAY() 로)
+            if _h1_hilite_today(_H1_TAB_SIG, _H1_HEAD_SIG):
+                _h1_log("오늘자 강조 규칙 설치")
     except Exception as e:
         _h1_log(f"신호 기록 실패: {str(e)[:80]}")
 
@@ -15236,20 +15239,30 @@ def _h1_day_borders(tab, head, rows, datecol=1):
             if prev is not None and day != prev:
                 cuts.append(i)
             prev = day
-        reqs = [{                                 # 먼저 전 구역의 테두리를 지운다 (안 하면 누적된다)
+        # [2026-12-08 버그수정] 지우기가 전혀 안 듣고 있었다.
+        #   updateBorders 의 "bottom" 은 **범위의 아래쪽 테두리 한 줄**이다.
+        #   범위 안쪽의 가로줄은 "innerHorizontal" 이다. 그래서 전에는
+        #   '마지막 행 밑줄 하나'만 지우고 안쪽 줄은 그대로 남았다 → 30일 창이
+        #   매시간 밀리면서 줄이 쌓여 거의 모든 행에 선이 그려졌다.
+        #   범위도 len(rows)+1 이 아니라 **시트 전체 행**으로 넓힌다 (창이 줄면
+        #   데이터 아래에 남은 옛 선까지 지워야 한다).
+        nrow = max(int(getattr(ws, "row_count", 0) or 0), len(rows) + 1)
+        reqs = [{
             "updateBorders": {
                 "range": {"sheetId": sid, "startRowIndex": 1,
-                          "endRowIndex": len(rows) + 1, "startColumnIndex": 0,
+                          "endRowIndex": nrow, "startColumnIndex": 0,
                           "endColumnIndex": ncol},
-                "bottom": {"style": "NONE"}}}]
+                "top": {"style": "NONE"},
+                "bottom": {"style": "NONE"},
+                "innerHorizontal": {"style": "NONE"}}}]
         for c in cuts[:200]:                      # 한 번에 너무 많은 요청을 보내지 않는다
             reqs.append({"updateBorders": {
                 "range": {"sheetId": sid, "startRowIndex": c, "endRowIndex": c + 1,
                           "startColumnIndex": 0, "endColumnIndex": ncol},
                 "bottom": {"style": "SOLID_MEDIUM",
                            "color": {"red": 0.25, "green": 0.25, "blue": 0.28}}}})
-        if len(reqs) <= 1:
-            return False                          # 구분할 날짜가 하나뿐
+        # [2026-12-08] 날짜가 하나뿐이어도 **지우기는 보내야** 한다.
+        #   전에는 여기서 return 해서 옛 선이 영원히 남았다.
         ws.spreadsheet.batch_update({"requests": reqs})
         return True
     try:
@@ -15257,6 +15270,64 @@ def _h1_day_borders(tab, head, rows, datecol=1):
         return ok
     except Exception as e:
         _h1_log(f"날짜 구분선 실패(기록에는 영향 없음): {str(e)[:80]}")
+        return False
+
+
+_H1_CF_MARK = 'LEFT($B2,10)=TEXT(TODAY(),"yyyy-mm-dd")'
+_H1_CF_DONE = {}
+
+
+def _h1_hilite_today(tab, head):
+    """[2026-12-08] '오늘자' 신호 행을 연노랑(#FFF0B3)으로 칠한다.
+
+    왜 셀 배경을 직접 칠하지 않는가: 매시간 다시 칠해야 하고, 자정이 지나면
+    어제 행의 색을 일일이 지워야 한다. 대신 **조건부 서식 규칙** 하나를 넣는다.
+    - 규칙은 ws.clear() · resize · 전면 재기록을 모두 살아남는다 (서식이 아니라 시트 속성).
+    - 날짜 판정을 시트가 스스로 TODAY() 로 한다. 이 스프레드시트 시간대가
+      America/New_York 이고 봇이 쓰는 시각도 ET 이므로 기준이 같다.
+      → **다음날 0시에 자동으로 꺼진다.** 봇이 아무것도 안 해도 된다.
+    - B열(색인 1)이 '시각ET' 인 탭 전용이다 (_H1_HEAD_SIG · _M3_HEAD_SIG 둘 다 그렇다).
+
+    한 프로세스에서 탭별로 한 번만 보낸다 (이미 같은 모양이면 API 호출 없음).
+    보기용이므로 여기서 터져도 기록·주문에는 영향이 없다."""
+    def _go():
+        ws = _h1_ws_raw(tab, head)
+        if ws is None:
+            return False
+        sid, ncol = ws.id, len(head)
+        nrow = max(int(getattr(ws, "row_count", 0) or 0), 1000)
+        if _H1_CF_DONE.get(tab) == (sid, ncol, nrow):
+            return False
+        meta = ws.spreadsheet.fetch_sheet_metadata(
+            {"fields": "sheets.properties.sheetId,sheets.conditionalFormats"})
+        olds = []
+        for sh in meta.get("sheets", []):
+            if sh.get("properties", {}).get("sheetId") != sid:
+                continue
+            for k, rule in enumerate(sh.get("conditionalFormats", []) or []):
+                try:
+                    f = rule["booleanRule"]["condition"]["values"][0]["userEnteredValue"]
+                except Exception:
+                    f = ""
+                if _H1_CF_MARK in f:
+                    olds.append(k)
+        reqs = [{"deleteConditionalFormatRule": {"sheetId": sid, "index": k}}
+                for k in sorted(olds, reverse=True)]          # 뒤에서부터 지운다
+        reqs.append({"addConditionalFormatRule": {"index": 0, "rule": {
+            "ranges": [{"sheetId": sid, "startRowIndex": 1, "endRowIndex": nrow,
+                        "startColumnIndex": 0, "endColumnIndex": ncol}],
+            "booleanRule": {
+                "condition": {"type": "CUSTOM_FORMULA", "values": [
+                    {"userEnteredValue": '=AND($B2<>"", ' + _H1_CF_MARK + ')'}]},
+                "format": {"backgroundColorStyle": {"rgbColor": {
+                    "red": 1.0, "green": 0.941, "blue": 0.702}}}}}}})
+        ws.spreadsheet.batch_update({"requests": reqs})
+        _H1_CF_DONE[tab] = (sid, ncol, nrow)
+        return True
+    try:
+        return bool(_h1_timeout(_go, _H1_SHEET_TIMEOUT * 2, False, f"오늘 강조({tab})"))
+    except Exception as e:
+        _h1_log(f"오늘 강조 실패(기록에는 영향 없음): {str(e)[:80]}")
         return False
 
 
@@ -16907,6 +16978,9 @@ def _m3_sig_sheet(cfg):
             try:
                 if _h1_day_borders(_M3_TAB_SIG, _M3_HEAD_SIG, srows, datecol=1):
                     _m3_log("신호 기록 날짜 구분선 갱신")
+                # [2026-12-08] 오늘자 행 강조 규칙 (한 번만 설치)
+                if _h1_hilite_today(_M3_TAB_SIG, _M3_HEAD_SIG):
+                    _m3_log("오늘자 강조 규칙 설치")
             except Exception:
                 pass
     except Exception as e:
