@@ -14724,6 +14724,46 @@ def _h1_notional_usd(instr, units):
     return float(units) * px / float(uj["c"].iloc[-1])
 
 
+def _h1_unit_cap(instr, cfg):
+    """[2026-12-09] 수량 상한을 **순자산에 연동**한다. 전에는 300,000 하드코딩이었다.
+
+    왜 바꾸나 (2026-12-09 측정, `wk/cap1.py`):
+      · 2021~26 420건 중 **162건(39%)** 이 300,000 에 걸렸다
+      · 손익 **+$100,704 → +$88,592 (−$12,113, −12%)**
+      · 더 나쁜 것은 **어디서** 깎이는가다 — 배수 2.5 거래 27건 중 24건이 걸려
+        **실효 배수 1.97** 로 내려갔다. 배수 체계는 '좋은 신호에 크게'인데
+        상한이 **정확히 그 좋은 신호만 골라서** 깎고 있었다.
+      · 상한이 증거금보다 먼저 묶이기 시작하는 순자산은 **$18,750**
+        (= 300,000 × 증거금률 5% ÷ 한도 80%). 2026-12 기준 이미 넘었다.
+
+    어떻게: 증거금 한도(순자산 × `H24_MARGIN_CAP`) 전부를 한 건에 쓸 수 있는 수량.
+    그 아래 `_h1_fit_units` 가 **이미 열린 포지션을 빼고** 실제 여유로 다시 줄이므로
+    여기서는 '절대 천장'만 담당한다. 조회가 실패하면 **옛 300,000 으로 안전 폴백**한다.
+
+    끄기: `H24_UNITS_CAP` 에 숫자를 넣으면 그 값으로 고정한다 (옛 동작 복원용).
+    """
+    g = _h1_os.environ.get
+    try:
+        fixed = int(float(g("H24_UNITS_CAP", "0") or 0))
+        if fixed > 0:
+            return fixed
+        hardmax = int(float(g("H24_UNITS_MAX", "1000000") or 1000000))   # 폭주 방지 천장
+        m = _h1_margin_state(cfg)
+        nav = float(m.get("nav") or 0)
+        mr = (m.get("rates") or {}).get(instr) or 0.0
+        if nav <= 0 or mr <= 0:
+            return 300000
+        noz1 = _h1_notional_usd(instr, 1)            # 1단위당 달러 명목
+        if not noz1 or noz1 <= 0:
+            return 300000
+        cap = float(g("H24_MARGIN_CAP", "0.80") or 0.80)
+        u = int((nav * cap / mr) / noz1)
+        return max(50000, min(u, hardmax))
+    except Exception as e:
+        _h1_log(f"수량 상한 계산 실패 — 300,000 으로 폴백: {str(e)[:60]}")
+        return 300000
+
+
 def _h1_fit_units(instr, units, cfg, who="H24"):
     """[2026-11-30] 증거금이 모자라면 **수량을 줄여서라도** 들어간다.
 
@@ -15438,7 +15478,7 @@ def _h1_place(instr, pend, cfg, now):
             _H1_STATE["tried"].discard(key)
             return "retry"
         units = risk_usd * float(uj.c.iloc[-1]) / dist
-    units = int(min(units, 300000))
+    units = int(min(units, _h1_unit_cap(instr, cfg)))     # [2026-12-09] 순자산 연동 (옛 300,000 고정)
     # [2026-11-30] 증거금이 모자라면 포기하지 말고 줄여서라도 들어간다
     units, _fitsc, _fitwhy = _h1_fit_units(instr, units, cfg, "H24")
     if units <= 0:
@@ -16548,7 +16588,7 @@ def _m3_place(instr, info, cfg, now, trades):
         if uj is None or not len(uj):
             return "USD/JPY 가격 없음"
         units = cfg["risk"] * float(uj["c"].iloc[-1]) / dist
-    units = int(min(units, 300000))
+    units = int(min(units, _h1_unit_cap(instr, _h1_cfg())))   # [2026-12-09] 순자산 연동
     units, _fitsc, _fitwhy = _h1_fit_units(instr, units, cfg, "M30")   # [2026-11-30]
     if units <= 0:
         return _fitwhy or "수량 0"
