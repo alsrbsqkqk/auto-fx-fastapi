@@ -13536,7 +13536,48 @@ _H1_RATES_DEFAULT = "USD:3.875,EUR:2.5,GBP:4.0,JPY:1.25,AUD:4.85"
 #: [2026-11-20] 미국 정책금리(목표범위 중간값). **사람이 건드리는 유일한 숫자다.**
 #  나머지 통화 금리는 OANDA 스왑금리에서 자동으로 역산한다 (_h1_live_rates).
 #  연준이 움직이면 이 값만 바꾸면 되고, 안 바꿔도 봇이 어긋남을 감지해 시트와 메일에 표시한다.
-_H1_USD_ANCHOR = float(_h1_os.environ.get("H24_USD_RATE", "3.875") or 3.875)
+_H1_USD_ANCHOR = float(_h1_os.environ.get("H24_USD_RATE", "3.875") or 3.875)   # (옛 값 — 아래 _h1_usd_anchor() 가 대신한다)
+
+#: [2026-12-11] **중앙은행 결정 기록**. 정책금리 탭은 이제 이 기록으로 만든다.
+#  왜 바꿨나: 12월 행을 OANDA 스왑금리에서 역산했더니 유로 1.90 · 일본 0.38 · 영국 3.21 처럼
+#  실제와 0.6~0.9%p 어긋났다. 스왑금리는 정책금리가 아니라 단기 자금시장 금리를 따라가서
+#  연말 달러 자금 경색 같은 것에 흔들린다. 게다가 기준점(미국 3.875)이 12-09 FOMC 인상
+#  (4.00~4.25%, 중간값 4.125)을 반영하지 못했다.
+#  형식 "날짜:통화:새금리" — 결정이 나면 Render 환경변수 H24_RATE_EVENTS 에 덧붙인다
+#  (예: 2026-12-17:EUR:2.75). 동결이면 안 적어도 된다. 결정일 다음 날 봇이 확인 메일을 보낸다.
+_H1_RATE_EVENTS_DEFAULT = "2026-12-09:USD:4.125"
+
+
+def _h1_rate_events():
+    out = []
+    raw = _H1_RATE_EVENTS_DEFAULT + "," + str(_h1_os.environ.get("H24_RATE_EVENTS", "") or "")
+    for part in raw.split(","):
+        try:
+            d, c, v = [x.strip() for x in part.split(":")]
+            out.append((_h1_pd.Timestamp(d, tz=_H1_NY), c.upper(), float(v)))
+        except Exception:
+            continue
+    return sorted(out, key=lambda x: x[0])
+
+
+def _h1_policy_at(t):
+    """그 시각의 정책금리 {통화: %} — 씨앗 마지막 달 + 그 뒤 결정 기록."""
+    seed = _h1_rate_months()
+    cur = dict(seed[-1][1]) if seed else {}
+    for d, c, v in _h1_rate_events():
+        if d <= t:
+            cur[c] = v
+    return cur
+
+
+def _h1_usd_anchor():
+    v = _h1_os.environ.get("H24_USD_RATE")
+    if v:
+        try:
+            return float(v)
+        except Exception:
+            pass
+    return float(_h1_policy_at(_h1_dt.now(_H1_NY)).get("USD", 3.875))
 
 #: 2026년 1~11월 월말 정책금리 — **과거 기록이라 바뀌지 않는다. 씨앗으로 한 번만 쓴다.**
 #  이후의 달은 봇이 매달 OANDA 에서 역산해 시트에 스스로 덧붙인다.
@@ -13604,7 +13645,7 @@ def _h1_live_rates(cfg):
                 pr[ins["name"]] = ((lr - sr) / 2.0, lr, sr, -(lr + sr) / 2.0)
     if not pr:
         return {}, {}, "OANDA 조회 실패"
-    cur = {"USD": _H1_USD_ANCHOR}
+    cur = {"USD": _h1_usd_anchor()}
     for _ in range(len(want) + 1):                    # 이어 붙여 나머지 통화를 푼다
         for ins, v in pr.items():
             b, q = ins.split("_")
@@ -13666,6 +13707,13 @@ def _h1_diff_note(d):
 
 def _h1_rates_table():
     out = {}
+    if not _h1_os.environ.get("H24_RATES"):           # [2026-12-11] 기본은 결정 기록에서
+        try:
+            pol = _h1_policy_at(_h1_dt.now(_H1_NY))
+            if pol:
+                return pol
+        except Exception:
+            pass
     for part in str(_h1_os.environ.get("H24_RATES", _H1_RATES_DEFAULT)).split(","):
         try:
             k, v = part.strip().split(":"); out[k.strip().upper()] = float(v)
@@ -13907,6 +13955,7 @@ _H1_EVENTS_DEFAULT = """
 2026-12-07 22:30|호주 RBA 금리결정|중
 2026-12-09 14:00|미국 FOMC 금리결정|상
 2026-12-10 08:30|미국 CPI|상
+2026-12-17 07:00|영국 BoE 금리결정|중
 2026-12-17 08:15|유럽 ECB 금리결정|중
 2026-12-17 18:30|일본 CPI|상
 2026-12-17 22:00|일본 BOJ 금리결정 (시각 추정)|상
@@ -15045,10 +15094,10 @@ def _h1_rate_sheet(cfg):
                 seen.add(m)
         rows1.sort(key=lambda x: x[0])
         fix = ""
+        _oanda = dict(cur) if cur else {}                     # 참고용 (OANDA 역산)
+        cur = _h1_policy_at(now)                              # [2026-12-11] 정책금리는 결정 기록으로
         if cur and ym not in seen:                            # 이번 달 — 매일 최신값으로 덮어쓴다
             prev = rows1[-1] if rows1 else None
-            if prev:
-                cur, fix = _h1_fix_anchor(cur, prev, order)
             chg = []
             for i, c in enumerate(order):
                 if prev and c in cur:
@@ -15061,8 +15110,34 @@ def _h1_rate_sheet(cfg):
             memo = " · ".join(chg) if chg else "변경 없음"
             rows1.append([ym] + [f"{cur[c]:.2f}" if c in cur else "" for c in order]
                          + [memo + (f"   [{fix}]" if fix else "")])
-        rows1.append(["", "", "", "", "", "", f"갱신 {now:%Y-%m-%d %H:%M} ET · 출처 {src}"
-                                              f" · 미국({_H1_USD_ANCHOR:.3f})만 기준점, 나머지는 자동 역산"])
+        _ev = [f"{d:%m-%d} {c} {v:.3f}" for d, c, v in _h1_rate_events()]
+        rows1.append(["", "", "", "", "", "", f"갱신 {now:%Y-%m-%d %H:%M} ET · 출처: 중앙은행 결정 기록"
+                                              f" (최근 {', '.join(_ev[-3:]) if _ev else '없음'})"])
+        if _oanda:
+            rows1.append(["", "", "", "", "", "", "참고 · OANDA 스왑 역산 (자금시장 금리라 정책금리와 다를 수 있다): "
+                          + " · ".join(f"{_H1_HEAD_RATE[1 + i]} {_oanda[c]:.2f}" for i, c in enumerate(order) if c in _oanda)])
+        # 결정일 다음 날 확인 메일 — 기록에 없으면 알려준다 (동결이면 무시하면 된다)
+        try:
+            _map = {"미국": "USD", "유럽": "EUR", "일본": "JPY", "호주": "AUD", "영국": "GBP"}
+            _have = {(d.date(), c) for d, c, v in _h1_rate_events()}
+            for _t, _nm, _lv in _h1_events_between(now - _h1_pd.Timedelta(days=3), now, cfg.get("events")):
+                if "금리결정" not in _nm:
+                    continue
+                _c = next((v for k, v in _map.items() if _nm.startswith(k)), None)
+                if not _c:
+                    continue
+                if any((_t.date() + _h1_pd.Timedelta(days=dd)) == x[0] and x[1] == _c
+                       for x in _have for dd in (-1, 0, 1)):
+                    continue
+                _h1_alert(f"금리 결정 확인 — {_nm} ({_t:%m-%d})",
+                          f"{_t:%m-%d %H:%M} ET {_nm} 이 있었다. 금리 표에는 아직 반영되지 않았다.\n\n"
+                          f"· 동결이었다면: 아무것도 안 해도 된다.\n"
+                          f"· 바뀌었다면: Render 환경변수 H24_RATE_EVENTS 에 "
+                          f"'{_t:%Y-%m-%d}:{_c}:새금리' 를 쉼표로 덧붙이면 다음 날 표가 바뀐다.\n"
+                          f"  (현재 기록: {_h1_os.environ.get('H24_RATE_EVENTS', '') or '없음'})",
+                          key=f"rateevt-{_t:%Y%m%d}-{_c}", every=86400 * 30)
+        except Exception:
+            pass
         if not _h1_rewrite(_H1_TAB_RATE, _H1_HEAD_RATE, rows1):
             return
         rows2 = []
@@ -16260,8 +16335,10 @@ _M3_TAB_ORD = "M30_주문"
 _M3_TAB_LIVE = "M30_실주문"
 _M3_TAB_SIG = "M30_신호"
 _M3_HEAD_ORD = ["키", "통화", "방향", "주문시각", "수량", "체결가", "거래ID", "손절pip", "결과"]
+# [2026-12-11] H24_실주문 과 **같은 열**로 맞췄다 (규칙상$ · 차이$ 추가). 사용자가 두 탭을 나란히 비교한다.
+#   규칙상$ = M30_신호 의 R(규칙) × M30 거래당 위험. 규칙 거래가 아직 안 끝났으면 빈칸.
 _M3_HEAD_LIVE = ["키", "통화", "방향", "진입시각", "수량", "체결가", "청산시각", "청산가",
-                 "실현손익$", "스왑$", "합계$", "기록시각"]
+                 "실현손익$", "스왑$", "합계$", "규칙상$", "차이$", "기록시각"]
 # [2026-11-30] 손익·청산방식 추가 — H24_신호 와 같은 '그림자 거래' 다.
 #   막힌 신호도 "안 막혔으면 어떻게 됐을까" 를 같은 규칙(2.0ATR 손절 · 84봉 시간청산)으로
 #   끝까지 돌려서 적는다. 그래야 필터가 돈을 아꼈는지 까먹었는지 나중에 셀 수 있다.
@@ -17217,11 +17294,26 @@ def _m3_sync_live(cfg):
     if code != 200:
         return
     rows = []
+    # [2026-12-11] 규칙상$ — M30_신호 의 같은 키(봉 시각) 행에서 R(규칙)을 가져온다
+    _sigR = {}
+    try:
+        for _r in (_h1_rows(_M3_TAB_SIG, _M3_HEAD_SIG) or []):
+            try:
+                _sigR[str(_r.get("키"))] = float(_r.get("R(규칙)"))
+            except Exception:
+                continue
+    except Exception:
+        pass
     for t in (j or {}).get("trades", []):
         rec = pend.get(str(t.get("id")))
         if not rec:
             continue
         pl = float(t.get("realizedPL") or 0); fin = float(t.get("financing") or 0)
+        _k = str(rec["키"])
+        _rr = _sigR.get(_k)
+        if _rr is None and len(_k) >= 2 and _k[-2:] not in ("00", "30"):   # 옛 키(주문 분) → 봉 시각
+            _rr = _sigR.get(_k[:-2] + ("30" if int(_k[-2:]) >= 30 else "00"))
+        _rule = round(_rr * cfg["risk"], 2) if _rr is not None else ""
         # [2026-12-01 버그수정] 청산시각을 **ET 로 환산**한다.
         #   예전엔 OANDA 가 준 UTC 문자열을 그대로 적어서, 같은 줄 안에서
         #   진입시각(ET)과 청산시각(UTC)이 5시간 어긋났다. H24_실주문 은 처음부터
@@ -17233,7 +17325,9 @@ def _m3_sync_live(cfg):
         rows.append([rec["키"], rec["통화"], rec["방향"], rec["주문시각"], rec["수량"],
                      rec["체결가"], _ct,
                      float(t.get("averageClosePrice") or 0), round(pl, 2), round(fin, 2),
-                     round(pl + fin, 2), f"{_h1_dt.now(_H1_NY):%Y-%m-%d %H:%M}"])
+                     round(pl + fin, 2), _rule,
+                     (round(pl + fin - _rule, 2) if _rule != "" else ""),
+                     f"{_h1_dt.now(_H1_NY):%Y-%m-%d %H:%M}"])
     if not rows:
         return
     try:
@@ -18616,6 +18710,462 @@ def kalshi_stat_endpoint():
             "마지막수집": _KX_STATE.get("last")}
 
 
+# ═══════════════════════════════════════════════════════════════════
+#  EG 유로횡보  ·  EUR/GBP 일봉 되돌림 (2026-12-11 확정)
+# ───────────────────────────────────────────────────────────────────
+#  검증: claude/EURGBP-전변수-최적화-2026-12-11.md (104,328 조합 · 2020~26 선정 · 2010~19 확인)
+#  규칙 (백테스트 out/eg/one.py 와 1:1):
+#   · 매일 17:00 ET 일봉 마감. z = (종가 − 20일 평균) / 20일 표준편차
+#   · z ≤ −1.75 매수 / z ≥ +1.75 매도. 진입은 마감 15시간 뒤 = **다음날 08:00 ET** 시장가
+#     (금요일 신호는 일요일 장 열릴 때)
+#   · 손절 = 진입가 ± 1.25 × 일봉 ATR(14) (OANDA 에 주문과 함께) · **익절 없음**
+#   · **7거래일(시장 열린 168시간)** 뒤 시간청산 · 포지션 1개 · 보유 중 마감된 신호는 버린다
+#   · 2020~26: 121건 승률 55% · 위험 $100 당 +$3,868 (6/7년) · 2010~19 +$2,981 (8/10년)
+#  H24·M30 과 통화쌍이 겹치지 않는다 (EUR_GBP 는 이 모듈만 쓴다).
+#  탭: EG_주문 (주문 기록) · EG_실주문 (닫힌 실거래, H24_실주문 과 같은 열) · EG_신호 (규칙 재생)
+# ═══════════════════════════════════════════════════════════════════
+
+_EG_NAME = "EG 유로횡보"
+_EG_INSTR = "EUR_GBP"
+_EG_KEYP = "EG-"
+_EG_TAB_ORD = "EG_주문"
+_EG_TAB_LIVE = "EG_실주문"
+_EG_TAB_SIG = "EG_신호"
+_EG_HEAD_ORD = list(_H1_HEAD_ORD)
+_EG_HEAD_LIVE = list(_H1_HEAD_LIVE)
+_EG_HEAD_SIG = ["키", "시각ET", "통화", "방향", "결과", "z", "진입시각", "진입가", "손절가",
+                "R(규칙)", "손익$(규칙·기본위험)", "청산방식", "보유h", "실체결가", "실수량",
+                "실현손익$", "기록시각"]
+_EG_STATE = {"log": [], "pending": None, "open": None, "last_sig": None, "done": set(),
+             "loaded": False, "fetch_t": None, "busy_until": None, "sig_t": None,
+             "rule": {}, "recorded": set()}
+
+
+def _eg_log(msg):
+    s = f"{_h1_dt.now(_H1_NY):%m-%d %H:%M} {msg}"
+    _EG_STATE["log"] = (_EG_STATE["log"] + [s])[-40:]
+    print(f"[EG] {msg}")
+
+
+def _eg_cfg():
+    g = _h1_os.environ.get
+
+    def on(k, d):
+        return str(g(k, d)).strip().lower() in ("on", "1", "true", "yes")
+    return {
+        "live": on("EG_LIVE", "on"),                 # 계산·시트 기록
+        "orders": on("EG_ORDERS", "on"),             # ★ 실거래 주문 (끄려면 off)
+        "risk": float(g("EG_RISK_USD", "500") or 500),
+        "L": int(float(g("EG_LOOKBACK", "20") or 20)),
+        "z": float(g("EG_Z", "1.75") or 1.75),
+        "slm": float(g("EG_SL_ATR", "1.25") or 1.25),
+        "hold_h": int(24 * float(g("EG_HOLD_DAYS", "7") or 7)),
+        "delay_h": float(g("EG_ENTRY_DELAY_H", "15") or 15),
+        "rate_diff": float(g("EG_RATE_DIFF", "-1.75") or -1.75),   # 규칙 재생의 스왑 추정용
+        "margin_cap": float(g("H24_MARGIN_CAP", "0.80") or 0.80),
+        "stop_nav": float(g("H24_STOP_NAV", "0") or 0),
+        "sheet": on("EG_SHEET", "on"),
+        "account": str(globals().get("ACCOUNT_ID") or "")
+                   or g("OANDA_ACCOUNT_ID") or g("OANDA_ACCOUNT") or "",
+    }
+
+
+# ── 시장 시간 (금 17:00 ~ 일 17:00 ET 닫힘) ──
+def _eg_closed(t):
+    wd, hr = t.weekday(), t.hour
+    return (wd == 4 and hr >= 17) or wd == 5 or (wd == 6 and hr < 17)
+
+
+def _eg_add_mkt_hours(t0, h):
+    """t0 부터 시장이 열린 시간을 h 시간 센 시각. 시간봉 h 개 = 백테스트의 보유 길이."""
+    t = t0.replace(minute=0, second=0, microsecond=0)
+    n = 0
+    while n < h:
+        if not _eg_closed(t):
+            n += 1
+        t = t + _h1_pd.Timedelta(hours=1)
+    return t
+
+
+def _eg_candles(gran, count):
+    params = {"granularity": gran, "price": "M", "count": count}
+    if gran == "D":
+        params.update(dailyAlignment=17, alignmentTimezone="America/New_York")
+    code, j = _h1_api("GET", f"/v3/instruments/{_EG_INSTR}/candles", params=params)
+    if code != 200:
+        raise RuntimeError(f"{gran} 캔들 {code} {str(j)[:80]}")
+    cs = j.get("candles", [])
+    t = _h1_pd.to_datetime([c["time"] for c in cs], utc=True).tz_convert(_H1_NY)
+    df = _h1_pd.DataFrame({k: [float(c["mid"][k]) for c in cs] for k in "ohlc"}, index=t)
+    df["done"] = [bool(c.get("complete")) for c in cs]
+    return df[~df.index.duplicated(keep="last")].sort_index()
+
+
+def _eg_indicators(d, cfg):
+    """d = 완성 일봉. z · 평균 · ATR(Wilder) — 백테스트와 같은 계산 (표준편차 ddof=1)."""
+    c = d["c"]
+    m = c.rolling(cfg["L"]).mean()
+    z = (c - m) / c.rolling(cfg["L"]).std()
+    tr = _h1_pd.concat([d["h"] - d["l"], (d["h"] - c.shift()).abs(), (d["l"] - c.shift()).abs()],
+                       axis=1).max(axis=1)
+    atr = tr.ewm(alpha=1 / 14, adjust=False).mean()
+    return z, m, atr
+
+
+def _eg_key(close_t):
+    return f"{_EG_KEYP}{_EG_INSTR}-{close_t:%Y%m%d%H%M}"
+
+
+def _eg_px(instr):
+    cfg = _eg_cfg()
+    if not cfg["account"]:
+        return None
+    code, j = _h1_api("GET", f"/v3/accounts/{cfg['account']}/pricing", params={"instruments": instr})
+    try:
+        p = (j or {}).get("prices", [])[0]
+        if not p.get("tradeable", True):
+            return None
+        return (float(p["bids"][0]["price"]) + float(p["asks"][0]["price"])) / 2
+    except Exception:
+        return None
+
+
+def _eg_units(cfg, dist, px_eg):
+    """위험 $ → 수량. 손실(파운드) = 수량 × dist → 달러 = × GBP/USD.
+    증거금은 H24·M30 과 같은 계좌 한도(순자산 × H24_MARGIN_CAP) 안에서만."""
+    gu = _eg_px("GBP_USD") or 1.30
+    units = cfg["risk"] / (dist * gu)
+    try:
+        m = _h1_margin_state(_h1_cfg(), force=True)
+        nav, used = float(m.get("nav") or 0), float(m.get("used") or 0)
+        if nav > 0:
+            mr = 0.0333                                   # 보수적으로 30:1 가정
+            room = nav * cfg["margin_cap"] - used
+            noz = units * px_eg * gu
+            if noz * mr > room:
+                units = max(0.0, room / mr / (px_eg * gu))
+                _eg_log(f"증거금 한도로 수량 축소 → {int(units):,}")
+    except Exception:
+        pass
+    return int(units)
+
+
+def _eg_load(cfg):
+    """재시작 복구: 주문 탭(이미 낸 신호) · 실주문 탭(마지막 청산시각) · OANDA 열린 거래."""
+    if _EG_STATE["loaded"]:
+        return
+    ro = _h1_rows(_EG_TAB_ORD, _EG_HEAD_ORD)
+    rl = _h1_rows(_EG_TAB_LIVE, _EG_HEAD_LIVE)
+    if ro is None or rl is None:
+        return
+    _EG_STATE["done"] = {r["키"] for r in ro if r.get("키")}
+    _EG_STATE["recorded"] = {r["키"] for r in rl if r.get("키")}
+    try:
+        xs = [_h1_pd.Timestamp(r["청산시각"], tz=_H1_NY) for r in rl if r.get("청산시각")]
+        if xs:
+            _EG_STATE["busy_until"] = max(xs)
+    except Exception:
+        pass
+    byid = {str(r.get("거래ID")): r for r in ro if r.get("거래ID")}
+    if cfg["account"]:
+        code, j = _h1_api("GET", f"/v3/accounts/{cfg['account']}/openTrades")
+        if code != 200:
+            return                                        # 다음 틱에 다시 (열린 거래를 모르고 넘어가면 안 된다)
+        for t in j.get("trades", []):
+            if t.get("instrument") != _EG_INSTR:
+                continue
+            u = float(t.get("currentUnits") or 0)
+            et = _h1_pd.Timestamp(t["openTime"]).tz_convert(_H1_NY)
+            rec = byid.get(str(t["id"]), {})
+            _EG_STATE["open"] = {"tid": str(t["id"]), "key": rec.get("키") or _eg_key(et),
+                                 "sd": 1 if u > 0 else -1, "units": abs(int(u)),
+                                 "e": float(t.get("price") or 0), "entry_t": et,
+                                 "end_t": _eg_add_mkt_hours(et, cfg["hold_h"])}
+            _eg_log(f"복구: 열린 거래 {t['id']} ({_EG_STATE['open']['key']}) · 시간청산 "
+                    f"{_EG_STATE['open']['end_t']:%m-%d %H:%M} ET")
+    _EG_STATE["loaded"] = True
+
+
+def _eg_record_closed(cfg, o, tr):
+    """닫힌 실거래 → EG_실주문 (H24_실주문 과 같은 열)."""
+    if o["key"] in _EG_STATE["recorded"]:
+        return
+    pl = float(tr.get("realizedPL") or 0)
+    fin = float(tr.get("financing") or 0)
+    px = float(tr.get("averageClosePrice") or 0)
+    try:
+        ct = _h1_pd.Timestamp(tr["closeTime"]).tz_convert(_H1_NY)
+    except Exception:
+        ct = _h1_dt.now(_H1_NY)
+    rr = _EG_STATE["rule"].get(o["key"])
+    rule_usd = round(rr * cfg["risk"], 2) if isinstance(rr, (int, float)) else ""
+    tot = round(pl + fin, 2)
+    row = [o["key"], _EG_INSTR, "매수" if o["sd"] == 1 else "매도", f"{o['entry_t']:%Y-%m-%d %H:%M}",
+           o["units"], o["e"], f"{ct:%Y-%m-%d %H:%M}", px, round(pl, 2), round(fin, 2), tot,
+           rule_usd, (round(tot - rule_usd, 2) if rule_usd != "" else ""),
+           f"{_h1_dt.now(_H1_NY):%Y-%m-%d %H:%M}"]
+    if cfg["sheet"]:
+        _h1_append(_EG_TAB_LIVE, _EG_HEAD_LIVE, [row])
+    _EG_STATE["recorded"].add(o["key"])
+    _EG_STATE["busy_until"] = ct
+    why = ("손절" if (px - (o["e"] - o["sd"] * o.get("dist", 0))) * o["sd"] <= 1e-5 and o.get("dist")
+           else "시간청산" if ct >= o["end_t"] - _h1_pd.Timedelta(minutes=5) else "수동/기타")
+    _eg_log(f"■ 청산 [{why}] @ {px:.5f} · ${tot:+,.2f}")
+    _h1_alert(f"거래 청산 [{_EG_NAME}] EUR/GBP {why}",
+              f"{'매수' if o['sd'] == 1 else '매도'} {o['units']:,}단위 {o['e']:.5f} → {px:.5f}\n"
+              f"실현 {pl:+,.2f} + 스왑 {fin:+,.2f} = ${tot:+,.2f}\n"
+              f"진입 {o['entry_t']:%m-%d %H:%M} ET · 청산 {ct:%m-%d %H:%M} ET",
+              key=f"egexit-{o['key']}", every=86400)
+
+
+def _eg_manage(cfg, now):
+    o = _EG_STATE["open"]
+    if not o:
+        return
+    code, j = _h1_api("GET", f"/v3/accounts/{cfg['account']}/trades/{o['tid']}")
+    tr = (j or {}).get("trade") or {}
+    if code != 200:
+        return
+    if tr.get("state") == "CLOSED":
+        _eg_record_closed(cfg, o, tr)
+        _EG_STATE["open"] = None
+        return
+    if now >= o["end_t"] and not o.get("closing"):
+        code2, j2 = _h1_api("PUT", f"/v3/accounts/{cfg['account']}/trades/{o['tid']}/close",
+                            data=_h1_json.dumps({"units": "ALL"}))
+        if code2 in (200, 201):
+            o["closing"] = True                           # 다음 틱에 CLOSED 상태로 읽어 기록한다
+            _eg_log(f"⏰ 시간청산 ({cfg['hold_h']}시간)")
+        else:
+            _eg_log(f"⚠️ 시간청산 실패 {code2} {str(j2)[:60]}")
+            _h1_alert(f"⚠️ 시간청산 실패 [{_EG_NAME}]", f"응답 {code2}\n{str(j2)[:200]}\n직접 닫아 주세요.",
+                      key=f"egclosefail-{o['key']}", every=3600)
+
+
+def _eg_order(cfg, p, now):
+    sd = p["sd"]
+    side = "매수" if sd == 1 else "매도"
+    dist = cfg["slm"] * p["atr"]
+    px = _eg_px(_EG_INSTR)
+    if px is None:
+        return "가격없음"                                 # 장 닫힘 → 다음 틱
+    row_base = [p["key"], _EG_INSTR, side, f"{now:%Y-%m-%d %H:%M}"]
+    if not cfg["orders"]:
+        _h1_append(_EG_TAB_ORD, _EG_HEAD_ORD, [row_base + ["", "", "", round(dist * 1e4, 1), "없음",
+                                                           "주문 off (EG_ORDERS=off) — 기록만"]])
+        _EG_STATE["busy_until"] = _eg_add_mkt_hours(now, cfg["hold_h"])   # 보유했다고 치고 다음 신호를 거른다
+        _eg_log(f"{side} 신호 (주문 off)")
+        return "주문off"
+    if cfg["stop_nav"] > 0:
+        m = _h1_margin_state(_h1_cfg(), force=True)
+        nav = float(m.get("nav") or 0)
+        if nav and nav < cfg["stop_nav"]:
+            _h1_append(_EG_TAB_ORD, _EG_HEAD_ORD, [row_base + ["", "", "", round(dist * 1e4, 1), "없음",
+                                                               f"중단선 — 순자산 ${nav:,.0f}"]])
+            return "중단선"
+    code, j = _h1_api("GET", f"/v3/accounts/{cfg['account']}/openTrades")
+    if code != 200:
+        return "조회실패"
+    if any(t.get("instrument") == _EG_INSTR for t in j.get("trades", [])):
+        _eg_log("EUR_GBP 이미 보유 중 — 건너뜀")
+        return "보유중"
+    units = _eg_units(cfg, dist, px)
+    if units < 1000:
+        _h1_append(_EG_TAB_ORD, _EG_HEAD_ORD, [row_base + [units, "", "", round(dist * 1e4, 1), "없음",
+                                                           "수량 부족 (증거금)"]])
+        return "증거금"
+    body = {"order": {"type": "MARKET", "instrument": _EG_INSTR, "units": str(sd * units),
+                      "timeInForce": "FOK", "positionFill": "DEFAULT",
+                      "stopLossOnFill": {"distance": f"{dist:.5f}"}}}          # 익절 없음
+    code, j = _h1_api("POST", f"/v3/accounts/{cfg['account']}/orders", data=_h1_json.dumps(body))
+    fill = (j or {}).get("orderFillTransaction")
+    tid = ((fill or {}).get("tradeOpened") or {}).get("tradeID")
+    if not (code in (200, 201) and fill and tid):
+        why = (((j or {}).get("orderCancelTransaction") or {}).get("reason")
+               or (j or {}).get("errorMessage") or str(j)[:80])
+        if "HALT" in str(why).upper() or "CLOSED" in str(why).upper():
+            return "가격없음"                              # 장 닫힘 → 재시도
+        _h1_append(_EG_TAB_ORD, _EG_HEAD_ORD, [row_base + [units, "", "", round(dist * 1e4, 1), "없음",
+                                                           f"실패 {code} {str(why)[:60]}"]])
+        _h1_alert(f"⛔ 주문 거절 [{_EG_NAME}] EUR/GBP {side}", f"응답 {code}\n사유 {why}",
+                  key=f"egrej-{p['key']}", every=3600)
+        return "실패"
+    e = float(fill.get("price") or px)
+    _h1_append(_EG_TAB_ORD, _EG_HEAD_ORD, [row_base + [units, e, str(tid), round(dist * 1e4, 1), "없음", "체결"]])
+    o = {"tid": str(tid), "key": p["key"], "sd": sd, "units": units, "e": e, "dist": dist,
+         "entry_t": now, "end_t": _eg_add_mkt_hours(now, cfg["hold_h"])}
+    _EG_STATE["open"] = o
+    _eg_log(f"✅ {side} {units:,}단위 @ {e:.5f} 손절 {e - sd * dist:.5f} ({dist * 1e4:.1f}핍) z {p['z']:+.2f}")
+    _h1_alert(f"거래 진입 [{_EG_NAME}] EUR/GBP {side}",
+              f"EUR/GBP {side} {units:,}단위 체결 {e:.5f}\n"
+              f"손절 {e - sd * dist:.5f} ({dist * 1e4:.1f}핍) · 익절 없음 · 이 거래 최대손실 약 ${cfg['risk']:,.0f}\n"
+              f"시간청산 예정 {o['end_t']:%m-%d %H:%M} ET (시장 열린 {cfg['hold_h']}시간 = 7거래일)\n\n"
+              f"신호: 20일 평균에서 z {p['z']:+.2f} 벗어남 → 평균 쪽으로 되돌림을 노린다.\n"
+              "손절은 OANDA 에 직접 걸려 있다. 손댈 필요 없다.",
+              key=f"egenter-{p['key']}", every=86400)
+    return "진입"
+
+
+def _eg_signal(cfg, now):
+    """마지막 완성 일봉의 신호 (10분에 한 번)."""
+    ft = _EG_STATE["fetch_t"]
+    if ft and (now - ft).total_seconds() < 600:
+        return _EG_STATE["pending"]
+    _EG_STATE["fetch_t"] = now
+    d = _eg_candles("D", 300)
+    d = d[d["done"]]
+    if len(d) < cfg["L"] + 20:
+        return None
+    z, m, atr = _eg_indicators(d, cfg)
+    i = len(d) - 1
+    zi = float(z.iloc[i])
+    close_t = d.index[i] + _h1_pd.Timedelta(days=1)
+    s = {"sd": 1 if zi <= -cfg["z"] else (-1 if zi >= cfg["z"] else 0), "z": round(zi, 3),
+         "atr": float(atr.iloc[i]), "mean": float(m.iloc[i]), "sig_t": close_t, "key": _eg_key(close_t)}
+    _EG_STATE["last_sig"] = s
+    bu = _EG_STATE["busy_until"]
+    if (s["sd"] == 0 or s["key"] in _EG_STATE["done"] or now - close_t > _h1_pd.Timedelta(days=3)
+            or (bu is not None and close_t < bu)):
+        _EG_STATE["pending"] = None
+        return None
+    if _EG_STATE["pending"] is None or _EG_STATE["pending"]["key"] != s["key"]:
+        _eg_log(f"신호 z {zi:+.2f} → {'매수' if s['sd'] == 1 else '매도'} 대기 "
+                f"(진입 {close_t + _h1_pd.Timedelta(hours=cfg['delay_h']):%m-%d %H:%M} ET 이후)")
+    _EG_STATE["pending"] = s
+    return s
+
+
+def _eg_sig_sheet(cfg, now):
+    """EG_신호 — 최근 120일 규칙 재생 (백테스트와 같은 판정). 한 시간에 한 번 탭 전체를 다시 쓴다."""
+    st = _EG_STATE["sig_t"]
+    if st and (now - st).total_seconds() < 3600:
+        return
+    _EG_STATE["sig_t"] = now
+    d = _eg_candles("D", 300)
+    d = d[d["done"]]
+    h = _eg_candles("H1", 3600)
+    z, m, atr = _eg_indicators(d, cfg)
+    ho, hh, hl, hc, hi = h["o"].values, h["h"].values, h["l"].values, h["c"].values, h.index
+    hdone = h["done"].values
+    real = {}
+    for r in (_h1_rows(_EG_TAB_ORD, _EG_HEAD_ORD) or []):
+        real[r["키"]] = r
+    live = {r["키"]: r for r in (_h1_rows(_EG_TAB_LIVE, _EG_HEAD_LIVE) or [])}
+    rows, busy = [], None
+    start = now - _h1_pd.Timedelta(days=120)
+    for i in range(cfg["L"] + 20, len(d)):
+        zi = float(z.iloc[i])
+        if not (zi <= -cfg["z"] or zi >= cfg["z"]):
+            continue
+        ct = d.index[i] + _h1_pd.Timedelta(days=1)
+        sd = 1 if zi < 0 else -1
+        key = _eg_key(ct)
+        side = "매수" if sd == 1 else "매도"
+        base = [key, f"{ct:%Y-%m-%d %H:%M}", "EUR/GBP", side]
+        if busy is not None and ct < busy:
+            if ct >= start:
+                rows.append(base + ["⛔ 보유 중 (건너뜀)", round(zi, 2)] + [""] * 10
+                            + [f"{now:%Y-%m-%d %H:%M}"])
+            continue
+        j0 = int(hi.searchsorted(ct + _h1_pd.Timedelta(hours=cfg["delay_h"])))
+        if j0 >= len(hi):
+            if ct >= start:
+                rows.append(base + ["⏳ 진입 대기", round(zi, 2)] + [""] * 10 + [f"{now:%Y-%m-%d %H:%M}"])
+            busy = now + _h1_pd.Timedelta(days=30)
+            continue
+        e = ho[j0]
+        dd = cfg["slm"] * float(atr.iloc[i])
+        sl = e - sd * dd
+        T = cfg["hold_h"] - 1
+        ex, xp, why = None, None, None
+        for q in range(T + 1):
+            j = j0 + q
+            if j >= len(hi) or not hdone[j]:
+                break
+            if (sd == 1 and hl[j] <= sl) or (sd == -1 and hh[j] >= sl):
+                ex, why = j, "손절"
+                xp = (min(ho[j], sl) if sd == 1 else max(ho[j], sl)) if q > 0 else sl
+                break
+            if q == T:
+                ex, xp, why = j, hc[j], "시간청산"
+        rr = rv = ""
+        if ex is not None:
+            days = (hi[ex] - hi[j0]).total_seconds() / 86400
+            R = (xp - e) * sd / dd - 1.5e-4 / dd + (days / 365) * (sd * cfg["rate_diff"] - 1.0) / 100 * e / dd
+            rr, rv = round(R, 3), round(R * 100, 2)
+            _EG_STATE["rule"][key] = R
+            busy = hi[ex]
+            held = round((hi[ex] - hi[j0]).total_seconds() / 3600 + 1, 1)
+        else:
+            why, held = "진행 중", ""
+            busy = _eg_add_mkt_hours(hi[j0], cfg["hold_h"])
+        if ct < start:
+            continue
+        ro = real.get(key) or {}
+        lv = live.get(key) or {}
+        res = ("✅ 실거래 진입" if ro.get("결과") == "체결" else
+               (f"⚠️ {ro.get('결과')}" if ro.get("결과") else "✅ 진입(규칙만)"))
+        rows.append(base + [res, round(zi, 2), f"{hi[j0]:%Y-%m-%d %H:%M}", round(e, 5), round(sl, 5),
+                            rr, rv, why, held, ro.get("체결가", ""), ro.get("수량", ""),
+                            lv.get("합계$", ""), f"{now:%Y-%m-%d %H:%M}"])
+    if rows and cfg["sheet"]:
+        _h1_rewrite(_EG_TAB_SIG, _EG_HEAD_SIG, rows)
+        try:
+            _h1_hilite_today(_EG_TAB_SIG, _EG_HEAD_SIG)
+        except Exception:
+            pass
+
+
+def _eg_tick(now):
+    cfg = _eg_cfg()
+    if not cfg["live"]:
+        return
+    _eg_load(cfg)
+    if not _EG_STATE["loaded"]:
+        return
+    try:
+        _eg_sig_sheet(cfg, now)
+    except Exception as e:
+        _eg_log(f"신호탭 실패: {str(e)[:80]}")
+    _eg_manage(cfg, now)
+    if _EG_STATE["open"]:
+        return
+    try:
+        p = _eg_signal(cfg, now)
+    except Exception as e:
+        _eg_log(f"일봉 실패: {str(e)[:60]}")
+        return
+    if not p or now < p["sig_t"] + _h1_pd.Timedelta(hours=cfg["delay_h"]):
+        return
+    r = _eg_order(cfg, p, now)
+    if r in ("가격없음", "조회실패"):
+        return                                            # 장 닫힘·일시 오류 → 다음 틱
+    _EG_STATE["done"].add(p["key"])
+    _EG_STATE["pending"] = None
+
+
+@app.get("/eg_status")                                               # type: ignore[name-defined]
+def eg_status_endpoint(run: int = 0):
+    cfg = _eg_cfg()
+    if run:
+        _EG_STATE["fetch_t"] = None
+        _EG_STATE["sig_t"] = None
+        _eg_tick(_h1_dt.now(_H1_NY))
+    s = _EG_STATE.get("last_sig") or {}
+    o = _EG_STATE.get("open")
+    return {"전략": f"{_EG_NAME} · EUR/GBP 일봉 되돌림",
+            "설정": {"계산": "on" if cfg["live"] else "off",
+                   "주문": "on (실거래)" if cfg["orders"] else "off (기록만)",
+                   "거래당위험$": cfg["risk"], "기준선일": cfg["L"], "z": cfg["z"],
+                   "손절ATR": cfg["slm"], "보유(시장시간)": cfg["hold_h"],
+                   "진입": f"일봉 마감 {cfg['delay_h']:g}시간 뒤 (08:00 ET)"},
+            "마지막신호": {k: (str(v) if k == "sig_t" else v) for k, v in s.items()},
+            "대기중": bool(_EG_STATE.get("pending")),
+            "보유": None if not o else {k: (str(v) if "_t" in k else v) for k, v in o.items()},
+            "마지막청산": str(_EG_STATE.get("busy_until") or ""),
+            "로그": _EG_STATE["log"][-15:]}
+
+
 # ───────────────────────── 루프·엔드포인트 ─────────────────────────
 
 async def _h1_loop():
@@ -18641,6 +19191,10 @@ async def _h1_loop():
             await _h1_asyncio.to_thread(_m3_sync_live, _m3_cfg())
         except Exception as e:
             print(f"⚠️ [M30] 실주문 동기화 예외: {e}")
+        try:                                             # [2026-12-11] EG 유로횡보 — 완전 분리 경로
+            await _h1_asyncio.to_thread(_eg_tick, _h1_dt.now(_H1_NY))
+        except Exception as e:
+            print(f"⚠️ [EG] tick 예외: {e}")
         await _h1_asyncio.sleep(30)
 
 
